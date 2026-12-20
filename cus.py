@@ -173,10 +173,14 @@ HOOK_SETTINGS_KEY = "cus"  # signature key in settings.json so we don't clobber 
 # already own a real dir — see _drain_sessions_dir. (Annotation 2026-09-14,
 # dual-review fix pass 1: corrected from "one `<pid>.json` per live session";
 # slot-4 held 1,001 sessions × 2 files = 2,002 names on 2026-09-11.)
+# 2026-12-20 (GH #285): added `rules` — the user's `~/.claude/rules/`, which
+# Claude Code 2.1.351 reads from `$CLAUDE_CONFIG_DIR/rules` (see the CLAUDE.md
+# note at SHARED_SYMLINK_FILES). Shared exactly the way `skills` is; like every
+# entry here it is linked only when `~/.claude/rules` exists (no dangling link).
 SHARED_SYMLINK_SUBDIRS = [
     "projects", "plugins", "agents", "skills", "commands", "memory", "hooks", "scripts",
     "plans", "file-history", "paste-cache", "session-env", "shell-snapshots", "tasks", "todos",
-    "sessions",
+    "sessions", "rules",
 ]
 
 # Peer-registry subdir name + where a mount's pre-migration files are parked.
@@ -194,7 +198,28 @@ SESSIONS_PARK_PREFIX = "sessions.bak-"
 # symlink with a real file and silently forks that mount off the share.
 # `cus doctor --fix-dirs` detects real-file-where-symlink-expected, folds
 # novel keys back into the shared file, and re-links.
-SHARED_SYMLINK_FILES = ["settings.json", "settings.local.json"]
+#
+# 2026-12-20 (GH #285): added `CLAUDE.md`. From Claude Code 2.1.351 the user
+# memory file is read from `$CLAUDE_CONFIG_DIR/CLAUDE.md`, not
+# `~/.claude/CLAUDE.md`, so every mounted session started with "CLAUDE.md and
+# ~/.claude/rules no longer load here because CLAUDE_CONFIG_DIR is set" — and
+# a session whose cwd is outside $HOME lost the global instructions entirely
+# (under $HOME the ancestor walk still found the file). The issue's author
+# verified on 2.1.351 that the symlink loads in full, and once (Claude Code
+# dedupes it against the ancestor-walk hit by realpath). This is an
+# UNDOCUMENTED CLAUDE_CONFIG_DIR behaviour and can change upstream.
+# CLAUDE.md is not JSON, so the stub-fold above does not apply to it: a real
+# CLAUDE.md found in a mount is the person's own file and doctor leaves it
+# alone (see _shared_file_is_json / doctor_mount).
+SHARED_SYMLINK_FILES = ["settings.json", "settings.local.json", "CLAUDE.md"]
+
+
+def _shared_file_is_json(fname: str) -> bool:
+    """Whether a SHARED_SYMLINK_FILES entry is a JSON settings file, i.e. one
+    doctor_mount may stub-fold. Decided by NAME, never by content: a CLAUDE.md
+    that happens to parse as JSON is still a person's prose, not a settings
+    stub to fold into the shared file and move aside (GH #285)."""
+    return fname.endswith(".json")
 
 # per_session mode (docs/plans/2026-07-02-per-session-accounts.md): slot dirs
 # are LIVE mounts — one CLAUDE_CONFIG_DIR per concurrent session, each holding
@@ -4374,6 +4399,9 @@ def doctor_mount(mount: Path, fix: bool = False, sessions_only: bool = False) ->
         original beside the mount (preserve-the-log), then relink. On key
         CONFLICTS the shared value wins — the stub was never intentionally
         maintained; it's a snapshot of whatever `claude /login` seeded.
+      - real NON-JSON FILE where symlink expected (a person's own CLAUDE.md in
+        a mount, GH #285) → never replaced, folded, moved or deleted: left in
+        place and reported with healed=False, under fix=True and fix=False.
       - .credentials.json not 0600 → chmod
 
     `sessions_only=True` (cus doctor --fix-sessions) skips non-sessions
@@ -4545,6 +4573,18 @@ def doctor_mount(mount: Path, fix: bool = False, sessions_only: bool = False) ->
                 note(fname, "symlink to wrong target", f"repoint{'ed' if fix else ''} → {target}")
             continue
         if link.is_file():
+            if not _shared_file_is_json(fname):
+                # GH #285: a real CLAUDE.md in a mount is something a person
+                # wrote (Claude Code's own warning tells them to create one
+                # holding `@~/.claude/CLAUDE.md`). The JSON stub-fold below
+                # would call it "unparseable" at best and, for prose that
+                # happens to parse, fold it into the shared file and move it
+                # aside. Touch nothing; say so; never claim a heal (#192).
+                note(fname, "real file where symlink expected",
+                     f"left in place (not JSON, never folded or replaced) — to share "
+                     f"{target}, merge your text into it and remove this file by hand",
+                     healed=False)
+                continue
             if fix:
                 try:
                     stub = read_json(link)

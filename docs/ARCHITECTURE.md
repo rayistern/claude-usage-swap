@@ -172,6 +172,7 @@ Method (2026-07-02): full listing of the production `~/.claude/` (35 entries), d
 | Entry | Why shared |
 |---|---|
 | `settings.json`, `settings.local.json` | Hooks, statusline, permission allowlist. A mount without them runs bare — no SessionStart logging, no statusline, no permissions (today's account dirs have a `{"theme": "dark"}` stub: exactly this bug). Symlinked as *files*. |
+| `CLAUDE.md`, `rules/` | **Added 2026-12-20 (GH #285).** The user's memory file and rules. From Claude Code 2.1.351 they are read from `$CLAUDE_CONFIG_DIR`, not `~/.claude/`, so a mounted session whose cwd is outside `$HOME` loaded no global instructions. `CLAUDE.md` is symlinked as a *file*, `rules/` as a dir; each only when it exists in `~/.claude/` (no dangling link — a later launch pre-flight or `cus doctor --fix-dirs` links it once it appears). |
 | `projects/` | Transcripts keyed by cwd. Sharing is what makes `--resume` work regardless of which mount a session started under (2026-05-19 unified-tree decision, verified then). |
 | `file-history/` | Checkpoint/file-history blobs referenced from transcripts; must travel with `projects/`. |
 | `paste-cache/` | Pasted-content blobs referenced from transcripts. |
@@ -209,7 +210,7 @@ New mounts are born correct: every mount-creation path (`scaffold_mount_dir`, lo
 >
 > Annotation 2026-09-14 (fix pass 2 / F-B-R1-1): unknown liveness fails OPEN (defer), not closed (park). The `.json` does not always carry `procStart` — 4 of 5 live shared-registry entries that day omitted it.
 
-**Known sharp edge:** anything that rewrites a shared *file* symlink via tempfile+rename (e.g. `/config` writing `settings.json`) replaces the symlink with a real file and silently forks that mount off the share. `cus doctor --fix-dirs` detects real-file-where-symlink-expected, folds any non-default keys back into the shared file, and re-links.
+**Known sharp edge:** anything that rewrites a shared *file* symlink via tempfile+rename (e.g. `/config` writing `settings.json`) replaces the symlink with a real file and silently forks that mount off the share. `cus doctor --fix-dirs` detects real-file-where-symlink-expected, folds any non-default keys back into the shared file, and re-links. That fold is for the JSON settings files only: a real `CLAUDE.md` in a mount is a person's own file, so doctor leaves it in place and reports it as not healed (GH #285).
 
 ## State machine — per-account thresholds
 
