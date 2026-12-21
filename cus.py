@@ -173,10 +173,14 @@ HOOK_SETTINGS_KEY = "cus"  # signature key in settings.json so we don't clobber 
 # already own a real dir — see _drain_sessions_dir. (Annotation 2026-09-14,
 # dual-review fix pass 1: corrected from "one `<pid>.json` per live session";
 # slot-4 held 1,001 sessions × 2 files = 2,002 names on 2026-09-11.)
+# 2026-12-20 (GH #285): added `rules` — the user's `~/.claude/rules/`, which
+# Claude Code 2.1.351 reads from `$CLAUDE_CONFIG_DIR/rules` (see the CLAUDE.md
+# note at SHARED_SYMLINK_FILES). Shared exactly the way `skills` is; like every
+# entry here it is linked only when `~/.claude/rules` exists (no dangling link).
 SHARED_SYMLINK_SUBDIRS = [
     "projects", "plugins", "agents", "skills", "commands", "memory", "hooks", "scripts",
     "plans", "file-history", "paste-cache", "session-env", "shell-snapshots", "tasks", "todos",
-    "sessions",
+    "sessions", "rules",
 ]
 
 # Peer-registry subdir name + where a mount's pre-migration files are parked.
@@ -194,7 +198,45 @@ SESSIONS_PARK_PREFIX = "sessions.bak-"
 # symlink with a real file and silently forks that mount off the share.
 # `cus doctor --fix-dirs` detects real-file-where-symlink-expected, folds
 # novel keys back into the shared file, and re-links.
-SHARED_SYMLINK_FILES = ["settings.json", "settings.local.json"]
+#
+# 2026-12-20 (GH #285): added `CLAUDE.md`. From Claude Code 2.1.351 the user
+# memory file is read from `$CLAUDE_CONFIG_DIR/CLAUDE.md`, not
+# `~/.claude/CLAUDE.md`, so every mounted session started with "CLAUDE.md and
+# ~/.claude/rules no longer load here because CLAUDE_CONFIG_DIR is set" — and
+# a session whose cwd is outside $HOME lost the global instructions entirely
+# (under $HOME the ancestor walk still found the file). The issue's author
+# verified on 2.1.351 that the symlink loads in full, and once (Claude Code
+# dedupes it against the ancestor-walk hit by realpath). This is an
+# UNDOCUMENTED CLAUDE_CONFIG_DIR behaviour and can change upstream.
+# CLAUDE.md is not JSON, so the stub-fold above does not apply to it: a real
+# CLAUDE.md found in a mount is the person's own file and doctor leaves it
+# alone (see _shared_file_is_json / doctor_mount).
+SHARED_SYMLINK_FILES = ["settings.json", "settings.local.json", "CLAUDE.md"]
+
+
+def _shared_file_is_json(fname: str) -> bool:
+    """Whether a SHARED_SYMLINK_FILES entry is a JSON settings file, i.e. one
+    doctor_mount may stub-fold. Decided by NAME, never by content: a CLAUDE.md
+    that happens to parse as JSON is still a person's prose, not a settings
+    stub to fold into the shared file and move aside (GH #285)."""
+    return fname.endswith(".json")
+
+
+# GH #285 mend (2026-12-21): the two shared entries that hold a person's own
+# WORDS — instructions they wrote — rather than state Claude Code or cus
+# generates. Two readers probed the first #285 change and found that only a
+# real CLAUDE.md file was respected: a real `rules/` in a mount went through
+# the generic real-dir merge (files only the mount had were MOVED into
+# `~/.claude/rules`, so a rule meant for one mount started applying to every
+# session on the machine, and on a same-name conflict the mount kept a real
+# dir its own session then read with those files gone), and a mount
+# `CLAUDE.md`/`rules` that was the person's own link to somewhere else was
+# silently repointed and reported healed. For these entries doctor_mount
+# therefore never merges, moves, deletes or repoints what a person put there:
+# it leaves it and reports healed=False. Only nothing-to-lose states are
+# healed — missing, a dangling link, an EMPTY real `rules/` dir. Every other
+# shared entry keeps its merge / repoint behaviour.
+PERSONAL_SHARED_ENTRIES = frozenset({"CLAUDE.md", "rules"})
 
 # per_session mode (docs/plans/2026-07-02-per-session-accounts.md): slot dirs
 # are LIVE mounts — one CLAUDE_CONFIG_DIR per concurrent session, each holding
@@ -4099,6 +4141,18 @@ def _symlink_shared_subdirs(dst: Path) -> list[str]:
     entry onto `dst`. An empty real dir is replaced with the symlink (safe
     re-scaffold for login-family mounts that grew a private empty `sessions/` —
     F-B-4); a non-empty real dir is left for doctor to drain.
+
+    Also links `CLAUDE.md` (GH #285 mend, 2026-12-21). This function is the one
+    step EVERY mount/login-dir creation path shares — scaffold_mount_dir,
+    scaffold_login_family_dir, scaffold_login_store_dir, migrate_account_dir,
+    `cus init`, `cus add` — and all but the first linked `rules` here while
+    leaving `CLAUDE.md` for a later doctor run; `cus login-mount` starts Claude
+    on the family dir before any doctor run, so that first session had the
+    user's rules without the user's memory file. Linking it here means a path
+    that shares `rules` cannot forget `CLAUDE.md`. The settings files are NOT
+    linked here on purpose: account/login dirs keep their own settings stub
+    (README, "per-account settings.json stubs"); only scaffold_mount_dir and
+    doctor link those.
     """
     _ensure_shared_sessions_dir()
     actions: list[str] = []
@@ -4123,7 +4177,21 @@ def _symlink_shared_subdirs(dst: Path) -> list[str]:
             continue
         link.symlink_to(target)
         actions.append(f"symlinked {sub} → {target}")
+    actions.extend(_symlink_shared_claude_md(dst))
     return actions
+
+
+def _symlink_shared_claude_md(dst: Path) -> list[str]:
+    """Link `dst/CLAUDE.md` → `~/.claude/CLAUDE.md` when the user has one and
+    `dst` holds nothing of that name — no file, no directory, no link (not
+    even a dangling one: what to do with a person's link is doctor_mount's
+    call, never a creation path's). GH #285."""
+    link = dst / "CLAUDE.md"
+    target = CLAUDE_DIR / "CLAUDE.md"
+    if os.path.lexists(link) or not target.exists():
+        return []
+    link.symlink_to(target)
+    return [f"symlinked CLAUDE.md → {target}"]
 
 
 def _proc_start_ticks(pid: int) -> str | None:
@@ -4374,6 +4442,16 @@ def doctor_mount(mount: Path, fix: bool = False, sessions_only: bool = False) ->
         original beside the mount (preserve-the-log), then relink. On key
         CONFLICTS the shared value wins — the stub was never intentionally
         maintained; it's a snapshot of whatever `claude /login` seeded.
+      - real NON-JSON FILE where symlink expected (a person's own CLAUDE.md in
+        a mount, GH #285) → never replaced, folded, moved or deleted: left in
+        place and reported with healed=False, under fix=True and fix=False.
+      - PERSONAL_SHARED_ENTRIES (`CLAUDE.md`, `rules` — GH #285 mend): what a
+        person put there is theirs. A real `rules/` dir holding anything is
+        never merged into the shared dir (not one file moved or deleted); a
+        LIVE symlink to somewhere else is never repointed; a wrong-shaped
+        entry (a directory named CLAUDE.md, a file named rules) is never
+        touched. Each is reported with healed=False. Still healed: missing,
+        a dangling symlink, an empty real `rules/` dir.
       - .credentials.json not 0600 → chmod
 
     `sessions_only=True` (cus doctor --fix-sessions) skips non-sessions
@@ -4438,6 +4516,17 @@ def doctor_mount(mount: Path, fix: bool = False, sessions_only: bool = False) ->
         if link.is_symlink():
             if link.resolve() != target.resolve():
                 old_target = os.readlink(link)
+                if sub in PERSONAL_SHARED_ENTRIES and link.exists():
+                    # GH #285 mend: a LIVE link to somewhere else is the
+                    # person's own rules dir kept elsewhere. Repointing it
+                    # silently swapped their rules for the shared ones and
+                    # called that a heal. (A dangling link reads nothing, so
+                    # it still falls through to the repoint below.)
+                    note(sub, f"symlink → {old_target}",
+                         f"left in place (your own link, never repointed) — to share "
+                         f"{target} instead, remove this link by hand and re-run "
+                         f"`cus doctor --fix-dirs`", healed=False)
+                    continue
                 if fix:
                     link.unlink()
                     link.symlink_to(target)
@@ -4504,6 +4593,48 @@ def doctor_mount(mount: Path, fix: bool = False, sessions_only: bool = False) ->
             continue
         if sessions_only:
             continue
+        if sub in PERSONAL_SHARED_ENTRIES and link.is_dir():
+            # GH #285 mend: a real `rules/` in a mount is rules a person wrote
+            # FOR THIS MOUNT. The generic merge below moved the files only the
+            # mount had into ~/.claude/rules — applying them to every session
+            # on the machine — and on a same-name conflict left a real dir
+            # whose own session no longer saw the moved files. So: anything
+            # inside → touch nothing, report, never claim a heal (#192). Only
+            # an EMPTY dir (nothing of anyone's to lose) becomes the link.
+            try:
+                empty = not any(link.iterdir())
+            except OSError:
+                empty = False  # unreadable — assume it holds something
+            if not empty:
+                note(sub, "real dir where symlink expected",
+                     f"left in place (your own rules: never merged, moved or deleted) — "
+                     f"sessions on this mount read these files and NOT {target}. To share "
+                     f"the user-wide rules instead, move the files you want to keep into "
+                     f"{target} by hand, remove this directory, and re-run "
+                     f"`cus doctor --fix-dirs`", healed=False)
+                continue
+            if fix:
+                try:
+                    link.rmdir()
+                    link.symlink_to(target)
+                except OSError as e:
+                    # A file landed between the emptiness check and rmdir: it
+                    # is now a non-empty personal dir — leave it.
+                    note(sub, "real dir where symlink expected",
+                         f"left in place (no longer empty: {e})", healed=False)
+                    continue
+            note(sub, "empty real dir where symlink expected",
+                 f"replace{'d' if fix else ''} with link → {target}")
+            continue
+        if sub in PERSONAL_SHARED_ENTRIES and link.exists():
+            # GH #285 mend: a FILE named `rules`. Claude Code reads a rules
+            # DIRECTORY, so this is not doing what its author meant, and the
+            # loop used to pass it in silence. Report; never touch.
+            note(sub, "not a directory where a directory symlink is expected",
+                 f"left in place, nothing touched — Claude Code reads `{sub}` as a "
+                 f"directory; rename or remove this entry by hand, then re-run "
+                 f"`cus doctor --fix-dirs` to link {target}", healed=False)
+            continue
         if link.is_dir():
             if fix:
                 # GH #192: merge RECURSIVELY (see _merge_real_dir_into_shared
@@ -4539,12 +4670,34 @@ def doctor_mount(mount: Path, fix: bool = False, sessions_only: bool = False) ->
             continue
         if link.is_symlink():
             if link.resolve() != target.resolve():
+                if fname in PERSONAL_SHARED_ENTRIES and link.exists():
+                    # GH #285 mend: a LIVE link to the person's own memory
+                    # file elsewhere is as much theirs as a real file here —
+                    # same treatment: left, reported, never claimed healed.
+                    # A dangling link still gets repointed below.
+                    note(fname, f"symlink → {os.readlink(link)}",
+                         f"left in place (your own link, never repointed) — to share "
+                         f"{target} instead, remove this link by hand and re-run "
+                         f"`cus doctor --fix-dirs`", healed=False)
+                    continue
                 if fix:
                     link.unlink()
                     link.symlink_to(target)
                 note(fname, "symlink to wrong target", f"repoint{'ed' if fix else ''} → {target}")
             continue
         if link.is_file():
+            if not _shared_file_is_json(fname):
+                # GH #285: a real CLAUDE.md in a mount is something a person
+                # wrote (Claude Code's own warning tells them to create one
+                # holding `@~/.claude/CLAUDE.md`). The JSON stub-fold below
+                # would call it "unparseable" at best and, for prose that
+                # happens to parse, fold it into the shared file and move it
+                # aside. Touch nothing; say so; never claim a heal (#192).
+                note(fname, "real file where symlink expected",
+                     f"left in place (not JSON, never folded or replaced) — to share "
+                     f"{target}, merge your text into it and remove this file by hand",
+                     healed=False)
+                continue
             if fix:
                 try:
                     stub = read_json(link)
@@ -4569,6 +4722,15 @@ def doctor_mount(mount: Path, fix: bool = False, sessions_only: bool = False) ->
                 note(fname, "real file where symlink expected", f"{detail}; stub kept as {fname}.stub-bak.{ts}; relinked")
             else:
                 note(fname, "real file where symlink expected", "would fold novel keys into shared and relink")
+            continue
+        if fname in PERSONAL_SHARED_ENTRIES and link.exists():
+            # GH #285 mend: a DIRECTORY (or other non-file) named CLAUDE.md.
+            # Claude Code reads a file there, so the mount's sessions load no
+            # user memory, and this loop used to pass it in silence.
+            note(fname, "not a file where a file symlink is expected",
+                 f"left in place, nothing touched — Claude Code reads `{fname}` as a "
+                 f"file; rename or remove this entry by hand, then re-run "
+                 f"`cus doctor --fix-dirs` to link {target}", healed=False)
             continue
         if not link.exists():
             if fix:

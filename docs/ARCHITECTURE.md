@@ -172,6 +172,7 @@ Method (2026-07-02): full listing of the production `~/.claude/` (35 entries), d
 | Entry | Why shared |
 |---|---|
 | `settings.json`, `settings.local.json` | Hooks, statusline, permission allowlist. A mount without them runs bare — no SessionStart logging, no statusline, no permissions (today's account dirs have a `{"theme": "dark"}` stub: exactly this bug). Symlinked as *files*. |
+| `CLAUDE.md`, `rules/` | **Added 2026-12-20 (GH #285).** The user's memory file and rules. From Claude Code 2.1.351 they are read from `$CLAUDE_CONFIG_DIR`, not `~/.claude/`, so a mounted session whose cwd is outside `$HOME` loaded no global instructions. `CLAUDE.md` is symlinked as a *file*, `rules/` as a dir; each only when it exists in `~/.claude/` (no dangling link — a later launch pre-flight or `cus doctor --fix-dirs` links it once it appears). **Mend 2026-12-21:** `CLAUDE.md` is linked by every creation path, not only `scaffold_mount_dir`: the link is made inside `_symlink_shared_subdirs`, the one step the login-family and login-store scaffolds, account-dir migration, `cus add` and `init` import all share (they linked `rules` but left `CLAUDE.md` for a later doctor run, and `cus login-mount` starts Claude on the family dir before one). These two entries hold a person's own words, so what a person put in a mount under either name is theirs — see the note under *Known sharp edge* below. |
 | `projects/` | Transcripts keyed by cwd. Sharing is what makes `--resume` work regardless of which mount a session started under (2026-05-19 unified-tree decision, verified then). |
 | `file-history/` | Checkpoint/file-history blobs referenced from transcripts; must travel with `projects/`. |
 | `paste-cache/` | Pasted-content blobs referenced from transcripts. |
@@ -209,7 +210,15 @@ New mounts are born correct: every mount-creation path (`scaffold_mount_dir`, lo
 >
 > Annotation 2026-09-14 (fix pass 2 / F-B-R1-1): unknown liveness fails OPEN (defer), not closed (park). The `.json` does not always carry `procStart` — 4 of 5 live shared-registry entries that day omitted it.
 
-**Known sharp edge:** anything that rewrites a shared *file* symlink via tempfile+rename (e.g. `/config` writing `settings.json`) replaces the symlink with a real file and silently forks that mount off the share. `cus doctor --fix-dirs` detects real-file-where-symlink-expected, folds any non-default keys back into the shared file, and re-links.
+**Known sharp edge:** anything that rewrites a shared *file* symlink via tempfile+rename (e.g. `/config` writing `settings.json`) replaces the symlink with a real file and silently forks that mount off the share. `cus doctor --fix-dirs` detects real-file-where-symlink-expected, folds any non-default keys back into the shared file, and re-links. That fold is for the JSON settings files only: a real `CLAUDE.md` in a mount is a person's own file, so doctor leaves it in place and reports it as not healed (GH #285).
+
+**A person's own `CLAUDE.md` and `rules/` in a mount (GH #285 mend, 2026-12-21).** For these two entries (`PERSONAL_SHARED_ENTRIES`) doctor heals only what has nothing of anyone's in it — a missing entry, a dangling symlink, an *empty* real `rules/` dir — and otherwise leaves the entry exactly as it is and reports it as not healed, under the launch pre-flight and `cus doctor --fix-dirs` alike:
+
+- a real `rules/` dir holding anything is **not** merged into `~/.claude/rules`: no file is moved or deleted. (The generic real-dir merge moved the files only the mount had into the shared dir, so a rule written for one mount began applying to every session on the machine, and on a same-name conflict the mount kept a real dir whose own session no longer saw the moved files.) The merge of every other shared dir is unchanged;
+- a *live* symlink to somewhere else — the person's own file or dir kept elsewhere — is not repointed. Other shared entries are still repointed;
+- a wrong-shaped entry (a directory named `CLAUDE.md`, a file named `rules`) is reported and not touched; it used to pass in silence.
+
+Consequence: while any of these stands in a mount, `cus doctor --fix-dirs` exits 1 and each launch into that mount prints a red `doctor could NOT heal` line. The finding's action text says what to do by hand.
 
 ## State machine — per-account thresholds
 
