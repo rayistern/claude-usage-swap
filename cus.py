@@ -2554,7 +2554,7 @@ def family_identity(account: str, family_id: str) -> dict:
         return {}
 
 
-def _shared_mount_holds(account: str, state: dict, config: dict | None = None) -> bool:
+def _shared_mount_holds(account: str, state: dict, config: dict | None = None, *, launch: bool = False) -> bool:
     """True iff the shared ~/.claude mount is a live holder of `account`.
 
     The shared mount holds state["active"] as a live account in `global` and
@@ -2573,22 +2573,20 @@ def _shared_mount_holds(account: str, state: dict, config: dict | None = None) -
     _hybrid_cycle excludes state["active"] from every slot target unconditionally
     (exclude_for_slots), never via a mount_in_use probe.
 
-    In `per_session` mode the shared ~/.claude mount is observe-only (the daemon
-    never manages it for bare sessions and never excludes state["active"] from
-    slot decisions), so we preserve the pre-existing, detectable-only behavior
-    there rather than newly blocking per_session slot moves onto state["active"].
+    Launch also reserves the active account in per_session mode (#241).
+    Other per_session operations, including slot move, retain the original
+    detectable-only rule for the observe-only shared mount.
     """
     if state.get("active") != account:
         return False
     mode = (config if config is not None else load_config()).get("mode", "global")
-    if mode in ("global", "hybrid"):
+    if mode in ("global", "hybrid") or (launch and mode == "per_session"):
         return True
-    # per_session: honor only a detectable live holder (unchanged behavior).
     return mount_in_use(CLAUDE_DIR)
 
 
 def _account_held_by_other_live_mount(state: dict, account: str, this_slot: str | None,
-                                      config: dict | None = None) -> bool:
+                                      config: dict | None = None, *, launch: bool = False) -> bool:
     """True iff `account` is currently live on a mount OTHER than `this_slot` — a
     live slot or the shared ~/.claude mount.
 
@@ -2614,11 +2612,11 @@ def _account_held_by_other_live_mount(state: dict, account: str, this_slot: str 
             return True
     # The shared mount counts too: a slot copying merkos while the shared mount
     # is live on merkos double-books it exactly the same way (issue #141).
-    return _shared_mount_holds(account, state, config)
+    return _shared_mount_holds(account, state, config, launch=launch)
 
 
 def _live_family_would_collide(account: str, candidate_creds: Path, this_slot: str | None,
-                               state: dict, config: dict | None = None) -> bool:
+                               state: dict, config: dict | None = None, *, launch: bool = False) -> bool:
     """True iff the refresh-token FAMILY in `candidate_creds` already runs on
     ANOTHER live mount of `account` — the shared ~/.claude mount or another live
     lane. That is the GH #104 clobber itself: two live mounts on one refresh-token
@@ -2638,7 +2636,7 @@ def _live_family_would_collide(account: str, candidate_creds: Path, this_slot: s
     gate the shared mount on `mount_in_use(CLAUDE_DIR)`, which reads False for
     bare sessions (they set no CLAUDE_CONFIG_DIR — issue #141), so a lane sharing
     the shared-mount account was invisible to them. Here the shared mount is
-    counted UNCONDITIONALLY in global/hybrid via `_shared_mount_holds`, exactly
+    counted in global/hybrid and for launches in per_session, exactly
     like the swap-time clobber guard.
 
     max_age_seconds=0 (ground-truth occupancy) for the same reason as
@@ -2654,7 +2652,7 @@ def _live_family_would_collide(account: str, candidate_creds: Path, this_slot: s
         return False
     cand_fp = _refresh_fingerprint(cand_rt)
     other_mounts: list[Path] = []
-    if _shared_mount_holds(account, state, config):
+    if _shared_mount_holds(account, state, config, launch=launch):
         other_mounts.append(CREDS_JSON)  # ~/.claude/.credentials.json (bare sessions)
     for s in occupied_slot_accounts(state, max_age_seconds=0.0).get(account, []):
         if s != this_slot:
@@ -9203,8 +9201,9 @@ def _execute_swap_locked(target_name: str, trigger: str, slot: str | None = None
     claimed_family = None
     install_src = None
     used_independent = False
+    launch = trigger in ("launch", "launch-liveness-reinstall")
     held_elsewhere = (slot is not None
-                      and _account_held_by_other_live_mount(state, target_name, slot, config))
+                      and _account_held_by_other_live_mount(state, target_name, slot, config, launch=launch))
     blank_reinstall = force_reinstall and target_name == current
     if (slot is not None and independent_logins_enabled(config)
             and (held_elsewhere or blank_reinstall)):
@@ -9388,8 +9387,8 @@ def _execute_swap_locked(target_name: str, trigger: str, slot: str | None = None
     # token. Degrade-to-safe: refusing a swap never logs anyone out; clobbering
     # does. The login-free remedy is another pooled family (`cus login-mount`).
     if (slot is not None and independent_logins_enabled(config)
-            and _account_held_by_other_live_mount(state, target_name, slot, config)
-            and _live_family_would_collide(target_name, install_src, slot, state, config)):
+            and _account_held_by_other_live_mount(state, target_name, slot, config, launch=launch)
+            and _live_family_would_collide(target_name, install_src, slot, state, config, launch=launch)):
         # The refusal that prevents the divergence-logout: this install source's
         # token family is already live on another mount of `target_name`. shared=true
         # is the whole reason we refuse; token_fp names the colliding family.
@@ -10731,6 +10730,9 @@ def _default_tmux_socket_path() -> str | None:
     return path
 
 
+_next_socket_read_warning = 0.0
+
+
 def _live_pane_slots(tmux_socket: str | None = None) -> list[tuple[str, str, str | None, str | None]]:
     """[(tmux session name, %pane id, slot-or-None, tmux socket)] for every
     live tmux pane on EVERY known tmux server: the default socket plus each
@@ -10760,9 +10762,13 @@ def _live_pane_slots(tmux_socket: str | None = None) -> list[tuple[str, str, str
                 if sk and sk != default_path and sk not in sockets:
                     sockets.append(sk)
         except Exception as e:  # noqa: BLE001 — say so; a silent collapse to [None] is H6 again
-            click.echo(click.style(f"warning: could not read sessions.log for tmux sockets ({e}); "
-                                   f"scanning the default server only — pane-keyed deprioritization "
-                                   f"on other servers is blind this pass", fg="yellow"))
+            global _next_socket_read_warning
+            now = time.monotonic()
+            if now >= _next_socket_read_warning:
+                _next_socket_read_warning = now + 300
+                click.echo(click.style(f"warning: could not read sessions.log for tmux sockets ({e}); "
+                                       f"scanning the default server only — pane-keyed deprioritization "
+                                       f"on other servers is blind this pass", fg="yellow"))
     out: list[tuple[str, str, str | None, str | None]] = []
     for sk in sockets:
         try:
@@ -25428,6 +25434,12 @@ def _projects_unhealable(mount: Path) -> bool:
     return _real_dir_collisions(link, target) > 0
 
 
+_LAUNCH_FAMILY_HINT = (
+    "Launch excludes families past the configured token lifetime. "
+    "Such a family may still be claimable via `cus slot move`."
+)
+
+
 def _launch_install_plan(account: str, lane: str, slot_dir: Path, state: dict, config: dict) -> dict:
     """READ-ONLY twin of `_execute_swap_locked`'s install-source selection, for
     the launch guard and `--dry-run` (GH #238-D, PR #240 second pass).
@@ -25436,11 +25448,8 @@ def _launch_install_plan(account: str, lane: str, slot_dir: Path, state: dict, c
              "kind": "mount"|"pooled-family"|"legacy-store"|"snapshot"|None,
              "family": str|None, "pool_exhausted": bool, "snapshot_dead_shape": bool}.
 
-    Mode caveat (PR #240 third pass): "held elsewhere" counts the shared
-    ~/.claude mount unconditionally only in `global` / `hybrid`. In
-    `per_session`, `_shared_mount_holds` / `_account_held_by_other_live_mount`
-    fall back to `mount_in_use(CLAUDE_DIR)`, which cannot see bare sessions
-    (#141), so a snapshot install beside them is not detected — GH #241.
+    Launch counts the shared mount in every mode, including per_session,
+    because bare sessions are invisible to mount_in_use (#241).
 
     Mirrors the executor's order: a lane that already HOLDS the account gets no
     install at all (so the mount's own bytes are what will run); otherwise, if
@@ -25459,7 +25468,7 @@ def _launch_install_plan(account: str, lane: str, slot_dir: Path, state: dict, c
         plan.update(source=mount_creds_path(slot_dir), kind="mount")
         return plan
     gate = independent_logins_enabled(config)
-    if gate and _account_held_by_other_live_mount(state, account, lane, config):
+    if gate and _account_held_by_other_live_mount(state, account, lane, config, launch=True):
         plan["held_elsewhere"] = True
         fam = free_login_family(account, state, config)
         if fam:
@@ -25548,7 +25557,7 @@ def _dry_run_preflight_checks(lane: str, slot_dir: Path, account: str, state: di
         raise click.ClickException(
             f"refusing --lane {lane}: '{account}' would need a distinct login family and none is "
             f"claimable{' (snapshot dead-shaped, pool empty)' if plan['snapshot_dead_shape'] else ''} — "
-            f"the real launch refuses here (GH #104 pool exhausted). Provision one: `cus login-mount "
+            f"GH #104 pool exhausted. {_LAUNCH_FAMILY_HINT} Provision one: `cus login-mount "
             f"{account}`. [dry-run: read-only check]")
     try:
         src_creds = read_json(plan["source"])
@@ -25560,7 +25569,7 @@ def _dry_run_preflight_checks(lane: str, slot_dir: Path, account: str, state: di
             f"{plan['source']}) are missing or blank-shaped — installing them would open the session "
             f"logged out (GH #141 install-point gate). Provision a fresh family (`cus login-mount "
             f"{account}`) or `cus relogin {account}`. [dry-run: read-only check]")
-    if plan["held_elsewhere"] and _live_family_would_collide(account, plan["source"], lane, state, config):
+    if plan["held_elsewhere"] and _live_family_would_collide(account, plan["source"], lane, state, config, launch=True):
         raise click.ClickException(
             f"refusing --lane {lane}: the credentials the launch would install ({plan['kind']}: "
             f"{plan['source']}) carry the SAME OAuth refresh-token family already live on another mount "
@@ -25913,8 +25922,8 @@ def _launch_prepare(account: str | None, state: dict, config: dict,
     # PR #240 second pass (c): `mount_in_use(CLAUDE_DIR)` reads False with dozens
     # of live BARE sessions (they set no CLAUDE_CONFIG_DIR — issue #141), so the
     # shared mount's account escaped this guard. Count it the way the swap-time
-    # clobber guard does: unconditionally in global/hybrid via _shared_mount_holds.
-    if _shared_mount_holds(account, state, config):
+    # clobber guard does for launches: in all three modes (#241).
+    if _shared_mount_holds(account, state, config, launch=True):
         live_mount_accts.add(account)
     if account in live_mount_accts and not force:
         # Phase 3b (#109) escape hatch: a SECOND live mount on one account is
@@ -26007,9 +26016,9 @@ def _launch_prepare(account: str | None, state: dict, config: dict,
                 raise click.ClickException(
                     f"refusing --lane {lane}: '{account}' is live on another mount and has no free "
                     f"independent login family to claim{' (its snapshot is dead-shaped too)' if plan['snapshot_dead_shape'] else ''} "
-                    f"— a copy would clobber the live one (GH #104). Provision another: "
+                    f"— a copy would clobber the live one (GH #104). {_LAUNCH_FAMILY_HINT} Provision another: "
                     f"`cus login-mount {account}`, then retry.")
-            if plan["source"] is not None and _live_family_would_collide(account, plan["source"], lane, state, config):
+            if plan["source"] is not None and _live_family_would_collide(account, plan["source"], lane, state, config, launch=True):
                 raise click.ClickException(
                     f"refusing --lane {lane}: the credentials that would run under it ({plan['kind']}: "
                     f"{plan['source']}) carry the SAME OAuth refresh-token family already live on the "
@@ -26333,7 +26342,7 @@ def _prefer_as_oom_victim() -> None:
               help="Rotation-set for this slot (GH #99). premium: honor the per-model weekly gate (swap off model-exhausted accounts). standard: ignore it (keep using their aggregate headroom). Default: per_session.default_pool.")
 @click.option("--force", is_flag=True, help="Launch even onto an account already live on another mount (GH #104: normally refused — two live mounts on one account sign one out).")
 @click.option("--lane", default=None, help="Launch into a specific slot (e.g. slot-8) instead of auto-picking. With independent_logins on and the lane holding its OWN login family for the account — provisioned by `cus login-mount <lane> <account>`, or already claimed for it by `cus slot move <lane> <account>` (GH #238-D) — this is how you give one account a 2nd independently-swappable lane (GH #109).")
-@click.option("--dry-run", "dry_run", is_flag=True, help="Pre-flight only (GH #238-D): run every refusal check that can be answered without writing — #104 on REAL token bytes (the family that would run under the lane vs every live mount — the shared mount included in global/hybrid; in per_session only when it is detectable, bare sessions there are GH #241), lock, lane/account mismatch, subscription, GH #192 projects/, pool exhaustion, the #141 blank-source gate, dead legacy store shape — and print the slot/account the launch would use. Writes NOTHING: no poll (auto picks from cached readings), no scaffold, reservation, heal, sync, install or state entry. Not covered: a refresh-grant probe (a store/mount/snapshot dead only at the grant), the executor may claim a different family than the one checked if its probe retires one, and bare sessions on the shared mount in per_session (GH #241). Run this BEFORE killing a pane's old claude when splitting it into its own lane.")
+@click.option("--dry-run", "dry_run", is_flag=True, help="Pre-flight only (GH #238-D): run every refusal check that can be answered without writing — #104 on REAL token bytes (the family that would run under the lane vs every live mount — the shared mount included in every mode), lock, lane/account mismatch, subscription, GH #192 projects/, pool exhaustion, the #141 blank-source gate, dead legacy store shape — and print the slot/account the launch would use. Writes NOTHING: no poll (auto picks from cached readings), no scaffold, reservation, heal, sync, install or state entry. Not covered: a refresh-grant probe (a store/mount/snapshot dead only at the grant). The executor may claim a different family than the one checked if its probe retires one. Run this BEFORE killing a pane's old claude when splitting it into its own lane.")
 @click.argument("claude_args", nargs=-1, type=click.UNPROCESSED)
 def launch_cmd(account: str | None, pool: str | None, force: bool, lane: str | None, claude_args: tuple[str, ...], dry_run: bool = False) -> None:
     """Launch claude in its own slot, pinned to an account (per_session).

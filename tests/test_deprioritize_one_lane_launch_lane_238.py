@@ -699,7 +699,8 @@ def _guard_refuses(account, lane, state, config):
         return True, str(e)
 
 
-def test_launch_guard_refuses_exactly_when_the_running_bytes_would_collide():
+@pytest.mark.parametrize("mode", ["hybrid", "per_session"])
+def test_launch_guard_refuses_exactly_when_the_running_bytes_would_collide(mode):
     """The Opus seat's two counterexamples plus the shared-mount blind spot,
     each in both directions. For every case: refused ⇔ _live_family_would_collide
     on the credentials the lane would run — never ⇔ a lease or a legacy store."""
@@ -738,19 +739,18 @@ def test_launch_guard_refuses_exactly_when_the_running_bytes_would_collide():
             assert refused is collide, (rt, msg)
 
         # (c) the SHARED mount as the other consumer: no live slot at all, bare
-        #     sessions ride ~/.claude on alpha (hybrid), invisible to mount_in_use
+        #     sessions ride ~/.claude on alpha, invisible to mount_in_use
         env.live_slots.clear(); cus._OCCUPIED_SLOTS_CACHE.clear()
         st = cus.load_state(); st["active"] = "alpha"; cus.save_state(st)
-        env.set_config({"mode": "hybrid", "independent_logins": {"use_independent_logins": True}})
+        env.set_config({"mode": mode, "independent_logins": {"use_independent_logins": True}})
         config = cus.load_config()
         cus.CREDS_JSON.write_text(_creds_blob("rt-shared"))
         for rt, expect in (("rt-shared", True), ("rt-a2", False)):
             mount.write_text(_creds_blob(rt))
             state = cus.load_state()
-            collide = cus._live_family_would_collide("alpha", mount, lane, state, config)
-            assert collide is expect
             refused, msg = _guard_refuses("alpha", lane, state, config)
-            assert refused is collide, (rt, msg)
+            assert refused is expect, (rt, msg)
+            assert cus._live_family_would_collide("alpha", mount, lane, state, config, launch=True) is expect
     finally:
         env.restore()
 
@@ -914,3 +914,43 @@ def test_pool_exhaustion_at_the_claim_probe_is_a_click_error_not_a_traceback():
         cus.claim_verified_login_family = saved_claim
         cus.CLAUDE_JSON = saved_cj
         env.restore()
+
+
+def test_per_session_launch_claims_family_beside_bare_sessions():
+    env = _Env(accounts=("alpha", "beta"))
+    saved_cj = _isolate_claude_json(env)
+    try:
+        env.set_config({"mode": "per_session", "independent_logins": {"use_independent_logins": True}})
+        lane = env.make_slot("beta", live=False)
+        state = cus.load_state()
+        state["active"] = "alpha"
+        cus.save_state(state)
+        cus.CREDS_JSON.write_text(_creds_blob("rt-alpha"))
+        config = cus.load_config()
+        # Ordinary slot moves still require a detectable shared holder.
+        assert not cus._account_held_by_other_live_mount(state, "alpha", lane, config)
+        refused, msg = _guard_refuses("alpha", lane, state, config)
+        assert refused and "may still be claimable via `cus slot move`" in msg
+        env.plant_family("alpha", "family-1", "rt-distinct")
+        assert not _guard_refuses("alpha", lane, state, config)[0]
+        cus._launch_prepare("alpha", state, config, lane=lane, dry_run=False)
+        creds = cus.read_json(cus.mount_creds_path(cus.slot_path(lane)))
+        assert cus._credential_refresh_token(creds) == "rt-distinct"
+    finally:
+        cus.CLAUDE_JSON = saved_cj
+        env.restore()
+
+
+def test_socket_log_warning_throttled(monkeypatch, capsys):
+    def unreadable():
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(cus, "_next_socket_read_warning", 0.0)
+    monkeypatch.setattr(cus, "tmux_is_available", lambda: True)
+    monkeypatch.setattr(cus, "_default_tmux_socket_path", lambda: None)
+    monkeypatch.setattr(cus, "_parse_sessions_log", unreadable)
+    monkeypatch.setattr(cus.subprocess, "run", lambda *a, **kw: cus.subprocess.CompletedProcess([], 0, ""))
+    for now, expected in [(10, True), (309, False), (310, True)]:
+        monkeypatch.setattr(cus.time, "monotonic", lambda: now)
+        assert cus._live_pane_slots() == []
+        assert ("could not read sessions.log" in capsys.readouterr().out) is expected
