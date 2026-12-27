@@ -750,7 +750,10 @@ def test_launch_guard_refuses_exactly_when_the_running_bytes_would_collide(mode)
             state = cus.load_state()
             refused, msg = _guard_refuses("alpha", lane, state, config)
             assert refused is expect, (rt, msg)
-            assert cus._live_family_would_collide("alpha", mount, lane, state, config, launch=True) is expect
+            if mode == "hybrid":
+                assert cus._live_family_would_collide("alpha", mount, lane, state, config) is expect
+            else:
+                assert cus._live_family_would_collide("alpha", mount, lane, state, config, launch=True) is expect
     finally:
         env.restore()
 
@@ -957,17 +960,19 @@ def test_socket_log_warning_throttled(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_per_session_blank_restart_protects_shared_snapshot(dry_run):
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("shared", ["rt-alpha", "rt-refreshed"])
+def test_per_session_blank_restart_protects_shared_snapshot(dry_run, force, shared):
     env = _Env()
     saved = _isolate_claude_json(env)
     try:
         env.set_config({"mode": "per_session", "independent_logins": {"use_independent_logins": False}})
         lane = env.make_slot("alpha", live=False)
         mount = cus.mount_creds_path(cus.slot_path(lane))
-        cus.CREDS_JSON.write_bytes(mount.read_bytes())
+        cus.CREDS_JSON.write_text(_creds_blob(shared))
         mount.write_text("{}")
         with pytest.raises(click.ClickException, match="GH #104") as exc:
-            cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane, dry_run=dry_run)
+            cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane, force=force, dry_run=dry_run)
         assert "bare sessions cannot be detected" in str(exc.value)
         assert mount.read_text() == "{}"
     finally:
@@ -1004,6 +1009,7 @@ def test_per_session_reserved_account_explanation():
 def test_launch_force_help_limits():
     result = CliRunner().invoke(cus.launch_cmd, ["--help"])
     assert result.exit_code == 0
+    assert "per_session shared account reservation" in " ".join(result.output.split())
     assert "does not bypass independent login checks" in " ".join(result.output.split())
 
 
@@ -1019,6 +1025,7 @@ def test_aged_family_refusal_does_not_suggest_slot_move(mode):
         config = cus.load_config()
         assert cus._family_past_wall("alpha", "family-1", config)
         refused, msg = _guard_refuses("alpha", lane, cus.load_state(), config)
+        assert "verified claim may still accept" in msg and "free_count_excludes_past_wall" in msg
         assert refused and "slot move" not in msg and "cus login-mount alpha" in msg
     finally:
         env.restore()
@@ -1035,4 +1042,145 @@ def test_per_session_forced_install_still_checks_pool():
         assert "slot move" not in str(exc.value) and "bare sessions cannot be detected" in str(exc.value)
     finally:
         cus.CLAUDE_JSON = saved
+        env.restore()
+
+
+def test_single_configured_account_can_launch():
+    env = _Env(accounts=("alpha",))
+    saved = _isolate_claude_json(env)
+    try:
+        env.set_config({"mode": "per_session"})
+        state, config = cus.load_state(), cus.load_config()
+        assert cus._launch_prepare("auto", state, config, dry_run=True)[2] == "alpha"
+        assert cus._launch_prepare("alpha", state, config)[2] == "alpha"
+        config["accounts"] = [{"name": "beta", "disabled": True}]
+        assert _guard_refuses("alpha", None, cus.load_state(), config)[0]
+    finally:
+        cus.CLAUDE_JSON = saved
+        env.restore()
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("shared", ["rt-alpha", "rt-refreshed"])
+@pytest.mark.parametrize("placement", ["new", "idle", "auto"])
+def test_force_cannot_place_shared_snapshot(placement, shared, dry_run):
+    env = _Env()
+    saved = _isolate_claude_json(env)
+    try:
+        env.set_config({"mode": "per_session", "independent_logins": {"use_independent_logins": False}})
+        cus.CREDS_JSON.write_text(_creds_blob(shared))
+        lane = env.make_slot("beta", live=False) if placement == "idle" else None
+        if placement == "new":
+            lane = "slot-9"
+        with pytest.raises(click.ClickException, match="GH #104"):
+            cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane,
+                                force=True, dry_run=dry_run)
+        if placement == "idle":
+            assert cus.load_state()["slots"][lane]["account"] == "beta"
+    finally:
+        cus.CLAUDE_JSON = saved
+        env.restore()
+
+
+@pytest.mark.parametrize("gate", [True, False])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_forced_restart_checks_running_login(gate, dry_run):
+    env = _Env()
+    saved = _isolate_claude_json(env)
+    try:
+        env.set_config({"mode": "per_session", "independent_logins": {"use_independent_logins": gate}})
+        lane = env.make_slot("alpha", live=False)
+        cus.CREDS_JSON.write_text(_creds_blob("rt-alpha"))
+        with pytest.raises(click.ClickException, match="SAME OAuth"):
+            cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane,
+                                force=True, dry_run=dry_run)
+        cus.mount_creds_path(cus.slot_path(lane)).write_text(_creds_blob("rt-distinct"))
+        assert cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane,
+                                   force=True, dry_run=dry_run)[0] == lane
+    finally:
+        cus.CLAUDE_JSON = saved
+        env.restore()
+
+
+def test_auto_pinned_to_second_live_lane():
+    env = _Env()
+    try:
+        env.set_config({"mode": "per_session", "per_session": {"lane_sharing": True},
+                        "independent_logins": {"use_independent_logins": False}})
+        env.make_slot("alpha", live=True)
+        lane = env.make_slot("beta", live=True)
+        state = cus.load_state()
+        state["accounts"]["beta"]["current_5h_pct"] = 40
+        assert cus._launch_prepare("auto", state, cus.load_config(), lane=lane, dry_run=True)[2] == "beta"
+    finally:
+        env.restore()
+
+
+def test_auto_reports_expired_accounts_without_reservation():
+    env = _Env()
+    try:
+        env.set_config({"mode": "per_session"})
+        state = cus.load_state()
+        for entry in state["accounts"].values():
+            entry["token_expired"] = True
+        refused, msg = _guard_refuses("auto", None, state, cus.load_config())
+        assert refused and "expired" in msg and "login-mount" not in msg
+    finally:
+        env.restore()
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "global"])
+def test_lock_advice_in_other_modes(mode):
+    env = _Env()
+    try:
+        env.set_config({"mode": mode, "session_locks": {"locked_slots": ["slot-9"]}})
+        refused, msg = _guard_refuses("beta", "slot-9", cus.load_state(), cus.load_config())
+        assert refused and "--force" in msg and "cus unlock" in msg
+    finally:
+        env.restore()
+
+
+def test_auto_skips_blank_join():
+    env = _Env()
+    try:
+        env.set_config({"mode": "per_session", "per_session": {"lane_sharing": True}})
+        blank = env.make_slot("alpha", live=True)
+        healthy = env.make_slot("beta", live=True)
+        cus.mount_creds_path(cus.slot_path(blank)).write_text("{}")
+        state = cus.load_state()
+        state["accounts"]["beta"]["current_5h_pct"] = 40
+        assert cus._launch_prepare("auto", state, cus.load_config(), dry_run=True)[0] == healthy
+    finally:
+        env.restore()
+
+
+def test_recovery_advice_matches_source():
+    env = _Env()
+    try:
+        env.set_config({"mode": "per_session", "per_session": {"lane_sharing": True},
+                        "independent_logins": {"use_independent_logins": False}})
+        state, config = cus.load_state(), cus.load_config()
+        env.live_slots.add(cus.CLAUDE_DIR.name)
+        cus.CREDS_JSON.write_text("{}")
+        refused, msg = _guard_refuses("alpha", None, state, config)
+        assert refused and "relogin alpha" in msg and "switch alpha" not in msg
+        (cus.ACCOUNTS_DIR / "account-beta" / ".credentials.json").write_text("{}")
+        refused, msg = _guard_refuses("beta", "slot-9", state, config)
+        assert refused and "relogin beta" in msg and "login-mount" not in msg
+    finally:
+        env.restore()
+
+
+def test_auto_explains_past_due_without_provisioning():
+    env = _Env()
+    try:
+        env.set_config({"mode": "per_session"})
+        state = cus.load_state()
+        state["accounts"]["alpha"]["subscription_past_due"] = True
+        state["accounts"]["beta"]["token_expired"] = True
+        refused, msg = _guard_refuses("auto", None, state, cus.load_config())
+        assert refused and "past due" in msg and "login-mount" not in msg
+        refused, msg = _guard_refuses("alpha", None, state, cus.load_config())
+        assert refused and "--force" in msg
+    finally:
         env.restore()
