@@ -3375,6 +3375,10 @@ def pick_launch_account(state: dict, config: dict) -> "SwapTarget | None":
     # lane set is locked; an account with no lanes recorded (e.g. live via the
     # shared mount) is never dropped — we never drop what we can't prove.
     lane_share_joinable = set(live_occupied)
+    # Reserve after taking the joinable set. Bare sessions are invisible,
+    # so reservation alone cannot establish a lane to join (#241).
+    if config.get("mode") == "per_session" and state.get("active"):
+        live_occupied.add(state["active"])
     _locked = _locked_slots(config)
     if _locked:
         _occ = occupied_slot_accounts(state)  # account -> [live slot names]
@@ -6922,7 +6926,7 @@ def _subscription_past_due_accounts(state: dict, config: dict) -> set:
             if isinstance(a, dict) and a.get("subscription_past_due")}
 
 
-def _past_due_refusal_text(account: str) -> str:
+def _past_due_refusal_text(account: str, *, launch: bool = False) -> str:
     """The one refusal message for an explicit placement onto a past-due
     account (GH #261) — `cus launch`, `cus slot move`, `cus switch` all say
     the same thing so the operator reads one fix, not three wordings."""
@@ -6931,7 +6935,7 @@ def _past_due_refusal_text(account: str) -> str:
             f"\"organization has disabled Claude subscription access\". Fix: the account owner "
             f"updates the payment method under claude.ai Settings, Billing; then `cus force-poll "
             f"{account}` clears the flag. Or pick another account. Lanes already on it are not "
-            f"moved. --force overrides.")
+            f"moved." + ("" if launch else " --force overrides."))
 
 
 def _subscription_blocked_accounts(state: dict, config: dict) -> set:
@@ -9220,6 +9224,8 @@ def _execute_swap_locked(target_name: str, trigger: str, slot: str | None = None
             install_src = login_store_creds_path(target_name, slot)
             used_independent = True
         elif held_elsewhere:
+            if launch and _reserved_launch_account(target_name, state, config):
+                raise RuntimeError("pool exhausted. " + _launch_reservation_advice(target_name))
             raise RuntimeError(
                 f"pool exhausted for '{target_name}': it is live on another mount and has no free "
                 f"independent login family to claim — refusing to install a clobbering copy. "
@@ -9386,7 +9392,8 @@ def _execute_swap_locked(target_name: str, trigger: str, slot: str | None = None
     # catches a mis-provisioned pool family that happens to share the snapshot's
     # token. Degrade-to-safe: refusing a swap never logs anyone out; clobbering
     # does. The login-free remedy is another pooled family (`cus login-mount`).
-    if (slot is not None and independent_logins_enabled(config)
+    protect_restart = (launch and blank_reinstall and _reserved_launch_account(target_name, state, config))
+    if (slot is not None and (independent_logins_enabled(config) or protect_restart)
             and _account_held_by_other_live_mount(state, target_name, slot, config, launch=launch)
             and _live_family_would_collide(target_name, install_src, slot, state, config, launch=launch)):
         # The refusal that prevents the divergence-logout: this install source's
@@ -9400,6 +9407,10 @@ def _execute_swap_locked(target_name: str, trigger: str, slot: str | None = None
                     "install source shares a live family on another mount (#104)",
                     slot=slot, account=target_name, login_family=(claimed_family or "legacy/snapshot"),
                     shared=True, token_fp=_collide_fp)
+        if launch and _reserved_launch_account(target_name, state, config):
+            raise RuntimeError(
+                f"refusing to install the SAME OAuth refresh-token family on {slot}. "
+                + _launch_reservation_advice(target_name))
         raise RuntimeError(
             f"refusing to install '{target_name}' onto lane {slot}: the credentials about to be "
             f"installed carry the SAME OAuth refresh-token family already live on the shared mount "
@@ -10730,7 +10741,7 @@ def _default_tmux_socket_path() -> str | None:
     return path
 
 
-_next_socket_read_warning = 0.0
+_next_socket_read_warning = 0.0  # Five-minute throttle per process.
 
 
 def _live_pane_slots(tmux_socket: str | None = None) -> list[tuple[str, str, str | None, str | None]]:
@@ -25434,10 +25445,18 @@ def _projects_unhealable(mount: Path) -> bool:
     return _real_dir_collisions(link, target) > 0
 
 
-_LAUNCH_FAMILY_HINT = (
-    "Launch excludes families past the configured token lifetime. "
-    "Such a family may still be claimable via `cus slot move`."
-)
+def _reserved_launch_account(account: str, state: dict, config: dict) -> bool:
+    return config.get("mode") == "per_session" and account == state.get("active")
+
+
+def _launch_reservation_advice(account: str) -> str:
+    return (f"The shared mount holds '{account}'. Launch reserves it because bare sessions cannot be detected "
+            f"(GH #104). Choose a different account or enable independent_logins.use_independent_logins, "
+            f"complete a fresh login with `cus login-mount {account}`, then run "
+            f"`cus launch {account} --lane <free-slot>` on an unused lane.")
+
+
+_LAUNCH_FAMILY_HINT = "The configured age filter can exclude older families from launch preflight."
 
 
 def _launch_install_plan(account: str, lane: str, slot_dir: Path, state: dict, config: dict) -> dict:
@@ -25531,18 +25550,22 @@ def _dry_run_preflight_checks(lane: str, slot_dir: Path, account: str, state: di
         raise click.ClickException(
             f"refusing --lane {lane}: state records '{cur}' on it but its mount has no "
             f".credentials.json ({mount_creds_path(slot_dir)}) — the launch's save-back of that "
-            f"account would fail (FileNotFoundError; `cus slot move {lane} ...` stops on the same "
-            f"thing). Restore the file from account-{cur}'s snapshot "
-            f"(`cp {ACCOUNTS_DIR / f'account-{cur}' / '.credentials.json'} {mount_creds_path(slot_dir)}`) "
-            f"or run `cus doctor`, then retry. [dry-run: read-only check]")
+            f"account would fail (FileNotFoundError). Run `cus doctor` to inspect the lane "
+            f"or choose an unused lane. [dry-run: read-only check]")
     gate_on = config.get("launch_gate", {}).get("enabled", True)
     plan = _launch_install_plan(account, lane, slot_dir, state, config)
     if plan["holds_account"]:
         if gate_on and slot_dir.exists() and mount_creds_path(slot_dir).exists() \
                 and _slot_mount_creds_dead(lane, slot_dir, account, state, config, allow_probe=False):
-            # Mirror the executor's verdict, not a stricter one (second pass): the
-            # real launch heals this — retire the lease, force-reinstall from a
-            # claimable family — and refuses only if none is claimable.
+            # With the pool off the reinstall uses the snapshot, even though
+            # the restart guard above inspected only the blank mount.
+            if _reserved_launch_account(account, state, config) and not independent_logins_enabled(config):
+                snapshot = ACCOUNTS_DIR / f"account-{account}" / ".credentials.json"
+                if _live_family_would_collide(account, snapshot, lane, state, config, launch=True):
+                    raise click.ClickException(
+                        f"refusing --lane {lane}: reinstall would duplicate a login family. "
+                        + _launch_reservation_advice(account))
+                return
             fam = free_login_family(account, state, config) if independent_logins_enabled(config) else None
             click.echo(click.style(
                 f"launch --dry-run WARNING: {lane}'s '{account}' mount credentials are blank-shaped "
@@ -25572,7 +25595,7 @@ def _dry_run_preflight_checks(lane: str, slot_dir: Path, account: str, state: di
     if plan["held_elsewhere"] and _live_family_would_collide(account, plan["source"], lane, state, config, launch=True):
         raise click.ClickException(
             f"refusing --lane {lane}: the credentials the launch would install ({plan['kind']}: "
-            f"{plan['source']}) carry the SAME OAuth refresh-token family already live on another mount "
+            f"{plan['source']}) carry the SAME OAuth refresh-token family as another mount "
             f"of '{account}' (GH #104). Provision a distinct family: `cus login-mount {account}`. "
             f"[dry-run: real token bytes compared]")
     if (plan["kind"] == "legacy-store"
@@ -25669,9 +25692,10 @@ def _launch_prepare(account: str | None, state: dict, config: dict,
                         locked_note = (
                             f" NOTE: account(s) {', '.join(_locked_only)} are live ONLY on locked slot(s) "
                             f"(session_locks.locked_slots) — those lanes are reserved to their owner and are "
-                            f"not auto-joined (GH #219). To use one: `cus unlock <slot>` to release the lock, "
-                            f"or `cus launch <account> --lane <slot> --force` to deliberately co-tenant the "
-                            f"locked lane.")
+                            f"not auto-joined (GH #219). Release the intended lock with `cus unlock <slot>`.")
+            if pool_config.get("mode") == "per_session" and state.get("active"):
+                raise click.ClickException("no launchable account. " +
+                                           _launch_reservation_advice(state["active"]) + locked_note)
             raise click.ClickException(
                 "no launchable account: every account is expired, erroring, or on a live mount with "
                 "per_session.lane_sharing off (GH #104 — won't double-book a live account; lane sharing "
@@ -25783,15 +25807,14 @@ def _launch_prepare(account: str | None, state: dict, config: dict,
             f"'{account}' has NO active Claude subscription (auto-detected: its org is "
             f"subscription-disabled for Claude Code) — a session on it opens logged-out. "
             f"Renew/re-enable the subscription in the Anthropic console, then `cus force-poll "
-            f"{account}` to clear the flag; or pick another account (`cus launch auto`). "
-            f"--force overrides.")
+            f"{account}` to clear the flag or pick another account.")
     # Past-due launch refusal (GH #261, 2026-10-11): two review sessions were
     # launched onto a past-due account and both walled at the first prompt.
     # The auto-pick path excludes it via _disabled_accounts(config, state);
     # this guards the EXPLICIT `cus launch <account>` path. --force overrides
     # once (e.g. the payment just cleared and the next poll hasn't run).
     if account in _subscription_past_due_accounts(state, config) and not force:
-        raise click.ClickException(_past_due_refusal_text(account))
+        raise click.ClickException(_past_due_refusal_text(account, launch=True))
 
     # Lane sharing (GH #109 lanes): if the chosen account is already live on a
     # slot lane, JOIN that lane (share its config dir) rather than refusing
@@ -25876,8 +25899,8 @@ def _launch_prepare(account: str | None, state: dict, config: dict,
                 if _lane_creds is None or _live_mount_creds_invalid(_lane_creds):
                     raise click.ClickException(
                         f"refusing to join lane {lane}: its mount credentials are blank/invalid — the "
-                        f"new session would open logged out (GH #190). Heal first: "
-                        f"`cus slot move {lane} {account}` or let the daemon's lane heal run, then retry.")
+                        f"new session would open logged out (GH #190). Choose another account or "
+                        f"provision an independent login on an unused lane.")
             if dry_run:
                 return lane, lane_dir, account
             state = load_state()
@@ -25987,7 +26010,7 @@ def _launch_prepare(account: str | None, state: dict, config: dict,
                 lease_notes.append(
                     f"{lane}'s lease names '{account}/{fam}' but that family is LIVE on "
                     f"{others_live[fam]} — stale bookkeeping from an idle-time reclaim; the lane's own "
-                    f"mount bytes decide (a `cus slot move` will re-lease it cleanly)")
+                    f"mount bytes decide")
             elif not store_ok:
                 lease_notes.append(
                     f"{lane}'s lease names '{account}/{fam}' but that family's store ({store}) is "
@@ -26013,20 +26036,22 @@ def _launch_prepare(account: str | None, state: dict, config: dict,
             # a pass on a bytes-level collision.
             plan = _launch_install_plan(account, lane, slot_path(lane), state, config)
             if plan["pool_exhausted"]:
+                if _reserved_launch_account(account, state, config):
+                    raise click.ClickException(
+                        f"refusing --lane {lane}: no free independent login family to claim. "
+                        f"{_LAUNCH_FAMILY_HINT} " + _launch_reservation_advice(account))
                 raise click.ClickException(
-                    f"refusing --lane {lane}: '{account}' is live on another mount and has no free "
+                    f"refusing --lane {lane}: '{account}' is held on another mount and has no free "
                     f"independent login family to claim{' (its snapshot is dead-shaped too)' if plan['snapshot_dead_shape'] else ''} "
                     f"— a copy would clobber the live one (GH #104). {_LAUNCH_FAMILY_HINT} Provision another: "
                     f"`cus login-mount {account}`, then retry.")
             if plan["source"] is not None and _live_family_would_collide(account, plan["source"], lane, state, config, launch=True):
+                advice = (_launch_reservation_advice(account) if _reserved_launch_account(account, state, config)
+                          else f"Enable independent logins, complete `cus login-mount {account}` and use an unused lane.")
                 raise click.ClickException(
                     f"refusing --lane {lane}: the credentials that would run under it ({plan['kind']}: "
-                    f"{plan['source']}) carry the SAME OAuth refresh-token family already live on the "
-                    f"shared mount or another lane of '{account}'. Two live mounts on one token family "
-                    f"log one of them out on the next rotation (GH #104 — the 2026-07-07 chats1a "
-                    f"logout). Re-home the lane to claim a distinct family (`cus slot move {lane} "
-                    f"<other-acct>` then `cus slot move {lane} {account}`, dry-run first) or "
-                    f"`cus login-mount {account}` to mint one.")
+                    f"{plan['source']}) carry the SAME OAuth refresh-token family as another mount "
+                    f"of '{account}' (GH #104). {advice}")
             if plan["kind"] == "mount":
                 # THE #238-D case: the lane already holds the account and is simply
                 # being (re)started — the executor installs nothing, and the bytes
@@ -26049,6 +26074,8 @@ def _launch_prepare(account: str | None, state: dict, config: dict,
                            f"family ({plan['kind']}{': ' + plan['family'] if plan['family'] else ''}) — "
                            f"token bytes verified not shared with any live mount (GH #109/#238-D)")
         if not independent_ok:
+            if _reserved_launch_account(account, state, config):
+                raise click.ClickException(_launch_reservation_advice(account))
             # Issue #219 / PR #220 dual review: when lane_sharing is ON and the
             # account's ONLY live lane(s) are LOCKED, the auto-join above skipped
             # them (a locked slot is reserved to its owner) and we fell through to
@@ -26069,15 +26096,14 @@ def _launch_prepare(account: str | None, state: dict, config: dict,
                         f"(session_locks.locked_slots) — lane sharing reserves a locked lane to its owner, "
                         f"so there is no lane to JOIN and minting a second mount would rotate the login "
                         f"token and sign one out (GH #104). Options: `cus unlock {_lk[0]}` to release the "
-                        f"lock; `cus launch {account} --lane {_lk[0]} --force` to deliberately co-tenant the "
-                        f"locked lane; or pick another account (`cus launch auto`).")
+                        f"lock or pick another account.")
             raise click.ClickException(
                 f"'{account}' is already running on a live mount. A second session on it would rotate "
                 f"its login token and sign one out (GH #104). Options: pick another account "
                 f"(`cus launch auto`); turn on per_session.lane_sharing to SHARE its lane; or give it a "
                 f"second INDEPENDENT lane — enable independent_logins, run "
                 f"`cus login-mount <free-slot> {account}`, then `cus launch {account} --lane <free-slot>`. "
-                f"(`--force` overrides, but that reintroduces the clobber.)")
+                f"Use a fresh browser login for the new lane.")
         click.echo(f"launch: '{account}' gets a 2nd independent lane {lane} (its own login — GH #109)")
 
     acct_state = state.get("accounts", {}).get(account, {})
@@ -26100,7 +26126,7 @@ def _launch_prepare(account: str | None, state: dict, config: dict,
         if lane in _locked_slots(config) and not force:
             raise click.ClickException(
                 f"refusing to launch onto locked slot '{lane}' (session_locks.locked_slots); "
-                f"pass --force to override or `cus unlock {lane}`")
+                f"use `cus unlock {lane}` to release the lock")
         if dry_run:
             # The remaining refusals live in the pre-flight below, interleaved
             # with writes (heal, sync, install). Ask their read-only twins here
@@ -26219,9 +26245,8 @@ def _launch_prepare(account: str | None, state: dict, config: dict,
             # operator gets the remediation, not a stack trace.
             raise click.ClickException(
                 f"launch --lane {slot_name}: could not install '{account}' — {e}. The lane's state "
-                f"records an account whose mount credentials file is missing; restore that file from "
-                f"the account's snapshot (or `cus doctor`) and retry. Lane left as it was, no creds "
-                f"written.") from e
+                f"records an account whose mount credentials file is missing. Inspect it with "
+                f"`cus doctor` or choose an unused lane.") from e
         except RuntimeError as e:
             # PR #240 third pass (H4-2): the same F-O-5 handler the auto path has.
             # Pool exhaustion after the claim probe retires a family, the #141
@@ -26229,10 +26254,7 @@ def _launch_prepare(account: str | None, state: dict, config: dict,
             # all surface as RuntimeError from the executor; on --lane they used
             # to escape as a traceback after a green --dry-run.
             raise click.ClickException(
-                f"launch --lane {slot_name}: could not install '{account}' onto {slot_name} — {e} "
-                f"Provision a fresh family (`cus login-mount {account}`), re-home the lane "
-                f"(`cus slot move {slot_name} {account}`), or retry. Lane left on its prior account "
-                f"(no creds written).") from e
+                f"launch --lane {slot_name}: could not install '{account}' onto {slot_name} — {e}") from e
     else:
         # ---- Auto-pick: bounded re-pick past an unusable slot ----
         # GH #192 root cause: launch exec'd claude onto a slot whose projects/
@@ -26340,8 +26362,8 @@ def _prefer_as_oom_victim() -> None:
 @click.argument("account", required=False)
 @click.option("--pool", type=click.Choice(list(VALID_POOLS)), default=None,
               help="Rotation-set for this slot (GH #99). premium: honor the per-model weekly gate (swap off model-exhausted accounts). standard: ignore it (keep using their aggregate headroom). Default: per_session.default_pool.")
-@click.option("--force", is_flag=True, help="Launch even onto an account already live on another mount (GH #104: normally refused — two live mounts on one account sign one out).")
-@click.option("--lane", default=None, help="Launch into a specific slot (e.g. slot-8) instead of auto-picking. With independent_logins on and the lane holding its OWN login family for the account — provisioned by `cus login-mount <lane> <account>`, or already claimed for it by `cus slot move <lane> <account>` (GH #238-D) — this is how you give one account a 2nd independently-swappable lane (GH #109).")
+@click.option("--force", is_flag=True, help="Skip launch entry guards. This does not bypass independent login checks at install (GH #104).")
+@click.option("--lane", default=None, help="Launch into a specific slot. For a second independent lane, enable independent logins and provision a fresh family with `cus login-mount <account>`.")
 @click.option("--dry-run", "dry_run", is_flag=True, help="Pre-flight only (GH #238-D): run every refusal check that can be answered without writing — #104 on REAL token bytes (the family that would run under the lane vs every live mount — the shared mount included in every mode), lock, lane/account mismatch, subscription, GH #192 projects/, pool exhaustion, the #141 blank-source gate, dead legacy store shape — and print the slot/account the launch would use. Writes NOTHING: no poll (auto picks from cached readings), no scaffold, reservation, heal, sync, install or state entry. Not covered: a refresh-grant probe (a store/mount/snapshot dead only at the grant). The executor may claim a different family than the one checked if its probe retires one. Run this BEFORE killing a pane's old claude when splitting it into its own lane.")
 @click.argument("claude_args", nargs=-1, type=click.UNPROCESSED)
 def launch_cmd(account: str | None, pool: str | None, force: bool, lane: str | None, claude_args: tuple[str, ...], dry_run: bool = False) -> None:
@@ -26360,12 +26382,10 @@ def launch_cmd(account: str | None, pool: str | None, force: bool, lane: str | N
     ACCOUNTS through slots (in-place, no restart), never sessions. Optional
     alias to make every launch slotted:  alias claude='cus launch auto --'
 
-    An account already live on another mount is refused (GH #104) — it would
-    sign one of the two out. Three ways past it: `--force` (accepts the
-    clobber); turn on per_session.lane_sharing to SHARE the existing lane; or,
-    for a second INDEPENDENTLY-swappable lane, enable independent_logins, run
-    `cus login-mount <free-slot> <account>`, then `cus launch <account> --lane
-    <free-slot>` (GH #109).
+    Launch reserves the shared account because bare sessions can be invisible
+    (GH #104). To use a second independent lane, enable independent logins,
+    complete `cus login-mount <account>` and launch with --lane <free-slot>.
+    Forcing entry can duplicate credentials when independent logins are off.
 
     Session mail (ListAgents / SendMessage) reaches a launched session only
     when its slot's peer registry is SHARED (GH #199). New slots are scaffolded

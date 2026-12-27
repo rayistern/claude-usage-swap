@@ -930,7 +930,7 @@ def test_per_session_launch_claims_family_beside_bare_sessions():
         # Ordinary slot moves still require a detectable shared holder.
         assert not cus._account_held_by_other_live_mount(state, "alpha", lane, config)
         refused, msg = _guard_refuses("alpha", lane, state, config)
-        assert refused and "may still be claimable via `cus slot move`" in msg
+        assert refused and "cus login-mount alpha" in msg and "slot move" not in msg
         env.plant_family("alpha", "family-1", "rt-distinct")
         assert not _guard_refuses("alpha", lane, state, config)[0]
         cus._launch_prepare("alpha", state, config, lane=lane, dry_run=False)
@@ -954,3 +954,85 @@ def test_socket_log_warning_throttled(monkeypatch, capsys):
         monkeypatch.setattr(cus.time, "monotonic", lambda: now)
         assert cus._live_pane_slots() == []
         assert ("could not read sessions.log" in capsys.readouterr().out) is expected
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_per_session_blank_restart_protects_shared_snapshot(dry_run):
+    env = _Env()
+    saved = _isolate_claude_json(env)
+    try:
+        env.set_config({"mode": "per_session", "independent_logins": {"use_independent_logins": False}})
+        lane = env.make_slot("alpha", live=False)
+        mount = cus.mount_creds_path(cus.slot_path(lane))
+        cus.CREDS_JSON.write_bytes(mount.read_bytes())
+        mount.write_text("{}")
+        with pytest.raises(click.ClickException, match="GH #104") as exc:
+            cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane, dry_run=dry_run)
+        assert "bare sessions cannot be detected" in str(exc.value)
+        assert mount.read_text() == "{}"
+    finally:
+        cus.CLAUDE_JSON = saved
+        env.restore()
+
+
+def test_per_session_auto_prefers_idle_alternative():
+    env = _Env()
+    try:
+        env.set_config({"mode": "per_session", "per_session": {"lane_sharing": True}})
+        env.make_slot("beta", live=False)
+        state = cus.load_state()
+        state["accounts"]["beta"]["current_5h_pct"] = 40
+        assert cus._launch_prepare("auto", state, cus.load_config(), dry_run=True)[2] == "beta"
+        del state["accounts"]["beta"]
+        assert cus.pick_launch_account(state, cus.load_config()) is None
+    finally:
+        env.restore()
+
+
+def test_per_session_reserved_account_explanation():
+    env = _Env()
+    try:
+        env.set_config({"mode": "per_session"})
+        refused, msg = _guard_refuses("alpha", None, cus.load_state(), cus.load_config())
+        assert refused and "shared mount" in msg and "bare sessions cannot be detected" in msg
+        assert "cus login-mount alpha" in msg and "--lane" in msg
+        assert all(s not in msg for s in ("launch auto", "lane_sharing", "--force"))
+    finally:
+        env.restore()
+
+
+def test_launch_force_help_limits():
+    result = CliRunner().invoke(cus.launch_cmd, ["--help"])
+    assert result.exit_code == 0
+    assert "does not bypass independent login checks" in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize("mode", ["per_session", "hybrid", "global"])
+def test_aged_family_refusal_does_not_suggest_slot_move(mode):
+    env = _Env()
+    try:
+        env.set_config({"mode": mode, "independent_logins": {"use_independent_logins": True}})
+        lane = env.make_slot("beta", live=False)
+        env.plant_family("alpha", "family-1", "rt-distinct")
+        cus.write_json(cus.login_family_provenance_path("alpha", "family-1"),
+                       {"minted_ts": "2000-01-01T00:00:00Z"})
+        config = cus.load_config()
+        assert cus._family_past_wall("alpha", "family-1", config)
+        refused, msg = _guard_refuses("alpha", lane, cus.load_state(), config)
+        assert refused and "slot move" not in msg and "cus login-mount alpha" in msg
+    finally:
+        env.restore()
+
+
+def test_per_session_forced_install_still_checks_pool():
+    env = _Env()
+    saved = _isolate_claude_json(env)
+    try:
+        env.set_config({"mode": "per_session", "independent_logins": {"use_independent_logins": True}})
+        lane = env.make_slot("beta", live=False)
+        with pytest.raises(click.ClickException, match="pool exhausted") as exc:
+            cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane, force=True)
+        assert "slot move" not in str(exc.value) and "bare sessions cannot be detected" in str(exc.value)
+    finally:
+        cus.CLAUDE_JSON = saved
+        env.restore()
