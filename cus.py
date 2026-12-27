@@ -2230,7 +2230,36 @@ def _family_claimable(account: str, family_id: str, config: dict | None = None) 
     return True
 
 
-def free_login_family(account: str, state: dict, config: dict | None = None) -> str | None:
+def _separate_login(account: str, *, family: str | None = None, slot: str | None = None,
+                    mount: Path | None = None) -> bool:
+    """Require a completed independent login. A lease alone can be stale."""
+    if family is not None:
+        provenance = login_family_provenance_path(account, family)
+        store = login_family_creds_path(account, family)
+        key, name = "family_id", family
+    else:
+        provenance = login_store_provenance_path(account, slot)
+        store = login_store_creds_path(account, slot)
+        key, name = "slot", slot
+    try:
+        # The collision check must also be able to inspect the shared login.
+        if not _credential_refresh_token(read_json(CREDS_JSON)):
+            return False
+        record = read_json(provenance)
+        if not (isinstance(record, dict) and record.get("bootstrapped") is False
+                and record.get("account") == account and record.get(key) == name):
+            return False
+        # Provisioning a store does not install it on an existing lane.
+        if mount is not None:
+            rt = _credential_refresh_token(read_json(mount))
+            return bool(rt and rt == _credential_refresh_token(read_json(store)))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def free_login_family(account: str, state: dict, config: dict | None = None,
+                      *, require_separate: bool = False) -> str | None:
     """Lowest-index usable family of `account` not leased to a live slot, or None
     if the pool is empty or fully leased (exhausted). This is the family a rescue
     swap claims.
@@ -2243,6 +2272,8 @@ def free_login_family(account: str, state: dict, config: dict | None = None) -> 
     cfg = config if config is not None else load_config()
     for fam in list_login_families(account):  # already sorted lowest-first
         if fam not in leased and _family_claimable(account, fam, cfg):
+            if require_separate and not _separate_login(account, family=fam):
+                continue
             return fam
     return None
 
@@ -2450,7 +2481,7 @@ def _oauth_refresh_grant(refresh_token: str) -> tuple[str, dict | None]:
 
 
 def claim_verified_login_family(account: str, state: dict, config: dict | None = None,
-                                *, require_verified: bool = False) -> str | None:
+                                *, require_verified: bool = False, require_separate: bool = False) -> str | None:
     """Pick a free family to claim, PROVEN alive (#127) — the execution-layer
     twin of free_login_family.
 
@@ -2470,10 +2501,10 @@ def claim_verified_login_family(account: str, state: dict, config: dict | None =
     False short-circuits to plain free_login_family."""
     cfg = config if config is not None else load_config()
     if not require_verified and not cfg.get("independent_logins", {}).get("verify_family_on_claim", True):
-        return free_login_family(account, state, cfg)  # F-O-2/F-F-12: thread config
+        return free_login_family(account, state, cfg, require_separate=require_separate)
     leased = leased_families(account, state)
     for fam in list_login_families(account):  # lowest-first
-        if fam in leased:
+        if fam in leased or (require_separate and not _separate_login(account, family=fam)):
             continue
         path = login_family_creds_path(account, fam)
         try:
@@ -9211,8 +9242,8 @@ def _execute_swap_locked(target_name: str, trigger: str, slot: str | None = None
     blank_reinstall = force_reinstall and target_name == current
     # A refreshed shared mount can differ from its snapshot while both
     # still belong to the same login. Never fall back to that snapshot.
-    if (launch and slot is not None and not independent_logins_enabled(config)
-            and _reserved_launch_account(target_name, state, config)):
+    reserved = launch and slot is not None and _reserved_launch_account(target_name, state, config)
+    if reserved and not independent_logins_enabled(config):
         raise RuntimeError(_launch_reservation_advice(target_name))
     if (slot is not None and independent_logins_enabled(config)
             and (held_elsewhere or blank_reinstall)):
@@ -9220,11 +9251,12 @@ def _execute_swap_locked(target_name: str, trigger: str, slot: str | None = None
         # token, retires dead stores (the pre-PR#126 poisoning landmines), and
         # persists the rotation into the store this install copies from.
         claimed_family = claim_verified_login_family(
-            target_name, state, config, require_verified=not held_elsewhere)
+            target_name, state, config, require_verified=not held_elsewhere, require_separate=reserved)
         if claimed_family is not None:
             install_src = login_family_creds_path(target_name, claimed_family)
             used_independent = True
-        elif has_independent_login(target_name, slot):
+        elif (has_independent_login(target_name, slot)
+              and (not reserved or _separate_login(target_name, slot=slot))):
             # Legacy per-slot family (superseded; retained until P5).
             install_src = login_store_creds_path(target_name, slot)
             used_independent = True
@@ -25511,10 +25543,12 @@ def _launch_install_plan(account: str, lane: str, slot_dir: Path, state: dict, c
     gate = independent_logins_enabled(config)
     if gate and _account_held_by_other_live_mount(state, account, lane, config, launch=True):
         plan["held_elsewhere"] = True
-        fam = free_login_family(account, state, config)
+        reserved = _reserved_launch_account(account, state, config)
+        fam = free_login_family(account, state, config, require_separate=reserved)
         if fam:
             plan.update(source=login_family_creds_path(account, fam), kind="pooled-family", family=fam)
-        elif has_independent_login(account, lane):
+        elif (has_independent_login(account, lane)
+              and (not reserved or _separate_login(account, slot=lane))):
             plan.update(source=login_store_creds_path(account, lane), kind="legacy-store")
         else:
             plan["pool_exhausted"] = True
@@ -26096,19 +26130,9 @@ def _prepare_launch_lane(account: str, state: dict, config: dict, pool: str, for
                            f"lease verified (not leased by another live lane, store present); the token "
                            f"bytes are checked next (GH #109/#238-D)")
         if lane is not None:
-            # THE decision (PR #240 second pass, H1): whether two live mounts
-            # would share a refresh-token family is a property of the BYTES that
-            # will actually run under the lane, never of a lease string or of
-            # `has_independent_login` (the 2026-07-07 chats1a store passed that
-            # and was a stale copy of the shared family). `_launch_install_plan`
-            # is the read-only twin of the executor's source selection — the
-            # mount itself when the lane already holds the account (the install
-            # no-ops, so nothing downstream would look), else the pooled family
-            # / legacy store / snapshot the executor would install — and
-            # `_live_family_would_collide` reads that file's token against every
-            # other live mount of the account, the shared mount included. This
-            # runs UNCONDITIONALLY of `independent_ok`: a legacy store never buys
-            # a pass on a bytes-level collision.
+            # Check the actual source even when a lease or store exists.
+            # For reserved launches provenance is also required: rotation
+            # can make two copies of one login look different.
             plan = _launch_install_plan(account, lane, slot_path(lane), state, config)
             if plan["pool_exhausted"]:
                 if _reserved_launch_account(account, state, config):
@@ -26128,13 +26152,12 @@ def _prepare_launch_lane(account: str, state: dict, config: dict, pool: str, for
                     f"{plan['source']}) carry the SAME OAuth refresh-token family as another mount "
                     f"of '{account}' (GH #104). {advice}")
             if plan["kind"] == "mount":
-                # THE #238-D case: the lane already holds the account and is simply
-                # being (re)started — the executor installs nothing, and the bytes
-                # that will run were just verified not to be shared with any other
-                # live mount of the account (the "other live mount" the trigger saw
-                # may even be this very lane). Proceed; a lease that disagreed with
-                # clean bytes is reported as a note, never a refusal (PR #240 third
-                # pass, both seats — this refused with a misleading #104 message).
+                if _reserved_launch_account(account, state, config) and not mount_in_use(slot_path(lane)):
+                    family = lane_lease[1] if lane_lease and lane_lease[0] == account else None
+                    if not (independent_logins_enabled(config) and _separate_login(
+                            account, family=family, slot=lane, mount=plan["source"])):
+                        raise click.ClickException(
+                            f"Cannot confirm a separate login on {lane}. " + _launch_reservation_advice(account))
                 independent_ok = True
                 for note in lease_notes:
                     announce(click.style(f"launch: note — {note}", fg="yellow"))

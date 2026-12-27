@@ -738,6 +738,7 @@ def test_launch_guard_refuses_exactly_when_the_running_bytes_would_collide(mode)
             refused, msg = _guard_refuses("alpha", lane, state, config)
             assert refused is collide, (rt, msg)
 
+        cus._write_family_provenance("alpha", "family-2", None)
         # (c) the SHARED mount as the other consumer: no live slot at all, bare
         #     sessions ride ~/.claude on alpha, invisible to mount_in_use
         env.live_slots.clear(); cus._OCCUPIED_SLOTS_CACHE.clear()
@@ -935,6 +936,7 @@ def test_per_session_launch_claims_family_beside_bare_sessions():
         refused, msg = _guard_refuses("alpha", lane, state, config)
         assert refused and "cus login-mount alpha" in msg and "slot move" not in msg
         env.plant_family("alpha", "family-1", "rt-distinct")
+        cus._write_family_provenance("alpha", "family-1", None)
         assert not _guard_refuses("alpha", lane, state, config)[0]
         cus._launch_prepare("alpha", state, config, lane=lane, dry_run=False)
         creds = cus.read_json(cus.mount_creds_path(cus.slot_path(lane)))
@@ -1094,9 +1096,10 @@ def test_forced_restart_checks_running_login(gate, dry_run):
         with pytest.raises(click.ClickException, match="SAME OAuth"):
             cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane,
                                 force=True, dry_run=dry_run)
-        cus.mount_creds_path(cus.slot_path(lane)).write_text(_creds_blob("rt-distinct"))
-        assert cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane,
-                                   force=True, dry_run=dry_run)[0] == lane
+        cus.CREDS_JSON.write_text(_creds_blob("rt-rotated"))
+        with pytest.raises(click.ClickException, match="shared mount"):
+            cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane,
+                                force=True, dry_run=dry_run)
     finally:
         cus.CLAUDE_JSON = saved
         env.restore()
@@ -1182,5 +1185,100 @@ def test_auto_explains_past_due_without_provisioning():
         assert refused and "past due" in msg and "login-mount" not in msg
         refused, msg = _guard_refuses("alpha", None, state, cus.load_config())
         assert refused and "--force" in msg
+    finally:
+        env.restore()
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("force", [True, False])
+@pytest.mark.parametrize("gate", [True, False])
+@pytest.mark.parametrize("source", ["idle", "blank", "beta", "dead", "alive", "unknown"])
+def test_reserved_launch_refuses_rotated_copy(monkeypatch, source, gate, force, dry_run):
+    env = _Env()
+    saved = _isolate_claude_json(env)
+    try:
+        env.set_config({"mode": "per_session", "independent_logins": {"use_independent_logins": gate}})
+        lane = "slot-9" if source == "blank" else env.make_slot(
+            "alpha" if source == "idle" else "beta", live=False)
+        if source != "idle":
+            args = [lane, "alpha"] if source in ("blank", "beta") else ["alpha"]
+            result = CliRunner().invoke(cus.cli, ["login-mount", *args, "--from-existing"])
+            assert result.exit_code == 0, result.output
+        cus.CREDS_JSON.write_text(_creds_blob("rt-rotated"))
+        calls = []
+
+        def probe(rt):
+            calls.append(rt)
+            return source, {"access_token": "fake-access", "refresh_token": "fake-next", "expires_in": 3600}
+
+        monkeypatch.setattr(cus, "_oauth_refresh_grant", probe)
+        with pytest.raises(click.ClickException, match="shared mount"):
+            cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane,
+                                force=force, dry_run=dry_run)
+        assert not calls
+    finally:
+        cus.CLAUDE_JSON = saved
+        env.restore()
+
+
+@pytest.mark.parametrize("pool", [True, False])
+def test_reserved_launch_restarts_separately_issued_login(pool):
+    env = _Env()
+    saved = _isolate_claude_json(env)
+    try:
+        env.set_config({"mode": "per_session", "independent_logins": {"use_independent_logins": True}})
+        lane = env.make_slot("alpha", live=False, family_id="family-1" if pool else None)
+        mount = cus.mount_creds_path(cus.slot_path(lane))
+        mount.write_text(_creds_blob("rt-own"))
+        if pool:
+            env.plant_family("alpha", "family-1", "rt-own")
+            cus._write_family_provenance("alpha", "family-1", None)
+        else:
+            cus.login_store_dir("alpha", lane).mkdir(parents=True)
+            cus.login_store_creds_path("alpha", lane).write_bytes(mount.read_bytes())
+            cus.write_login_provenance("alpha", lane, None)
+        for dry in (True, False):
+            assert cus._launch_prepare("alpha", cus.load_state(), cus.load_config(),
+                                       lane=lane, dry_run=dry)[0] == lane
+    finally:
+        cus.CLAUDE_JSON = saved
+        env.restore()
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_reserved_claim_skips_copy_before_separate_family(verify):
+    env = _Env()
+    saved = _isolate_claude_json(env)
+    try:
+        env.set_config({"mode": "per_session", "independent_logins": {
+            "use_independent_logins": True, "verify_family_on_claim": verify}})
+        lane = env.make_slot("beta", live=False)
+        env.plant_family("alpha", "family-1", "rt-alpha")
+        cus._write_family_provenance("alpha", "family-1", None, bootstrapped=True)
+        env.plant_family("alpha", "family-2", "rt-own")
+        cus._write_family_provenance("alpha", "family-2", None)
+        cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane)
+        assert cus.slot_leased_family(cus.load_state(), lane) == ("alpha", "family-2")
+    finally:
+        cus.CLAUDE_JSON = saved
+        env.restore()
+
+
+@pytest.mark.parametrize("missing", ["record", "shared", "match"])
+def test_reserved_restart_requires_evidence(missing):
+    env = _Env()
+    try:
+        env.set_config({"mode": "per_session", "independent_logins": {"use_independent_logins": True}})
+        lane = env.make_slot("alpha", live=False, family_id="family-1")
+        env.plant_family("alpha", "family-1", "rt-own")
+        if missing != "record":
+            cus._write_family_provenance("alpha", "family-1", None)
+        if missing != "match":
+            cus.mount_creds_path(cus.slot_path(lane)).write_text(_creds_blob("rt-own"))
+        if missing == "shared":
+            cus.CREDS_JSON.unlink()
+            cus.CREDS_JSON.mkdir()
+        with pytest.raises(click.ClickException, match="shared mount"):
+            cus._launch_prepare("alpha", cus.load_state(), cus.load_config(), lane=lane, dry_run=True)
     finally:
         env.restore()
