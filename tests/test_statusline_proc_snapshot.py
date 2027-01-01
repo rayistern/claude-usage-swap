@@ -437,7 +437,7 @@ def test_site_deep_prune_stores_holds_back_when_the_legacy_slot_becomes_live():
 
 
 def test_site_launch_prepare_lane_refuses_a_lane_that_became_live_on_another_account():
-    env = _Env({"alpha": _valid("at-a", "rt-a"), "beta": _valid("at-b", "rt-b")}, active="alpha",
+    env = _Env({"alpha": _valid("at-a", "rt-a"), "beta": _valid("at-b", "rt-b")}, active="beta",
                config={"mode": "per_session"})
     try:
         lane = env.make_slot("beta", live=False, mount_creds=_valid("at-b", "rt-b"))

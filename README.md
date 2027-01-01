@@ -229,6 +229,7 @@ Everything above describes `mode: global` (the default): one live mount (`~/.cla
 - Each session launched via `cus launch` gets its own **slot dir** (`~/claude-accounts/slot-<n>/`, used as `CLAUDE_CONFIG_DIR`) holding one account's credentials. Four sessions on four accounts burn each account ~4× slower.
 - When an account crosses its ladder step, the daemon runs the **same in-place two-file swap, scoped to that slot** — the session on top keeps running mid-conversation (no `/exit`, no `--resume`), and the other slots' caches are never touched.
 - The daemon **never writes `~/.claude/`** in per_session mode: bare `claude` launches keep working on whatever account it holds, observed and SOS-flagged but never swapped. (In `hybrid` mode — below — the daemon *does* manage `~/.claude/` too.)
+- With multiple configured accounts, `cus launch` reserves the shared account even when no bare session is visible. Choose another account or enable independent logins, run `cus login-mount <account>` with a fresh login and use `--lane <free-slot>`. `--force` cannot override this reservation. A single configured account keeps the previous launch behavior.
 - Enter/leave with `cus mode per-session` / `cus mode global` (validated, reversible — global-mode code paths are untouched). Optional alias so every launch is slotted: `alias claude='cus launch auto --'`.
 
 **Slot locks & rotation-set pools (per_session / hybrid):**

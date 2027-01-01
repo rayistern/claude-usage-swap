@@ -525,6 +525,8 @@ def test_launch_prepare_records_pool():
     env = _Env()
     try:
         state = cus.load_state()
+        state["active"] = "gamma"
+        cus.save_state(state)
         cfg = _config()
         slot_name, _, acct = cus._launch_prepare("alpha", state, cfg, pool="standard")
         fresh = cus.load_state()

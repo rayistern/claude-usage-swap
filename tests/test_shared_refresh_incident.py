@@ -412,7 +412,8 @@ def test_incident_unheld_install_keeps_family_for_second_lane(monkeypatch):
     """A plain install of an account no other mount holds uses the snapshot,
     so the account's one free family is left for a second concurrent lane."""
     from test_login_pool import _Env
-    env = _Env(accounts=("sample", "other"))
+    # The first account holds the shared mount. Keep sample genuinely unheld.
+    env = _Env(accounts=("other", "sample"))
     try:
         env.set_config({"mode": "per_session", "independent_logins": {"use_independent_logins": True}})
         env.plant_family("sample", "family-1", "fake-independent")
