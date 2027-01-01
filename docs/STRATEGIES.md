@@ -2,6 +2,17 @@
 
 The "strategy" knob controls which account `cus` picks as a swap target when an account crosses a threshold. Set in `~/claude-accounts/config.yaml` under `strategy:`. The picker is invoked by `decide_swap()` after the threshold check decides we need to swap *away* from the current account.
 
+## Plan sizes and percentages
+
+Each usage percentage is the share of that account's own window already used. Window capacity varies by plan size, so equal percentages can represent different amounts of remaining capacity. Swap strategies do not adjust for plan size.
+
+In `cus panes --me`, both estimates cover only the 5-hour window. Neither accounts for weekly allowances.
+
+- `SIZING` estimates how long the current account's headroom will last. It uses the higher of the account's measured burn rate across all panes and this pane's burn rate. If required inputs are missing, the line says `unknown` or is absent.
+- `PLACEMENT` estimates how long another account's headroom would last if this pane moved there. It skips disabled and past-due accounts. Accounts without a fresh tier or headroom reading appear on a separate `no estimate` line. The estimate adds this pane's burn rate to the other account's own rate. If that rate is unmeasured, the line says it assumes the account is idle. The `PLACEMENT` line is absent if no other account has an estimate.
+
+The current account's measured burn rate already includes this pane, so `SIZING` doesn't add it again. Compare the two estimates only roughly.
+
 ## Current strategies (shipping in v0.1)
 
 ### `smart` (recommended default)
@@ -17,6 +28,7 @@ Pipeline:
    - **Burn-soon bonus**: if the candidate's 5h clock is ticking (`current_5h_pct > 0`) AND its 5h window will reset within `burn_window_hours` (default 2), add a bonus proportional to how soon the reset is. Sooner reset = bigger bonus. **Reasoning**: a 5h window that's about to reset has "free" remaining capacity — if we don't use it, it goes to waste. The user articulated this exactly: "if one resets in 1 hour, that one should be burned before the one that resets in 4 hours."
    - **Reset-proximity preference** (`reset_proximity_weight`, default 8.0; GH #42): beyond the `burn_window` cutoff above, a small continuous term spanning the full 5-hour horizon that still leans selection toward the earlier-resetting account. Scaled small so it only breaks genuine ties — the headroom score (0–100) and burn-soon bonus dominate. Set to 0 to disable.
    - **Cold-account penalty** (off by default): if `current_5h_pct == 0`, deprioritize. The 5h clock starts on the first message — an account at 0% has its clock NOT ticking. Future "straddle" strategies (see below) may want to favor keeping at least one cold account in reserve.
+   - **Lane-load penalty**: subtract the same penalty as `headroom` for lanes already running on the account.
 4. **Trigger 2 (hard 7d cap on *active* account)** — separately from the picker, `decide_swap()` checks the active account's 7d. If it crosses `hard_7d_cap_pct`, swap immediately regardless of the progressive ladder. This is what enforces "never go over 80%."
 
 Config (`smart_strategy:`):
@@ -34,7 +46,7 @@ smart_strategy:
 
 ### `headroom`
 
-Simpler version of `smart` — same hard 7d cap filter, but pure weighted headroom score without burn-soon bonus or cold-account handling. Good for users who want a straightforward "pick the one with most room" but with the 7d cap protection.
+Like `smart`, this strategy applies the hard 7-day cap. It favors the account with the most percentage headroom. It weights the unused percentages in the 5-hour and 7-day windows, then subtracts any lane-load penalty. It skips the burn-soon bonus, reset-proximity preference, and cold-account penalty.
 
 Config (`headroom_strategy:`):
 
@@ -193,11 +205,19 @@ Hand the swap decision to an LLM instead of a hand-coded scoring function. The o
 
 ### `cost_aware`
 
-Different Pro/Max plan tiers have different rate-limit-tier costs. If we can read `claudeAiOauth.rateLimitTier` per account from `.credentials.json` and know each tier's effective cap, the strategy could route based on **tokens-per-dollar** rather than usage percentage.
+**Concept**
 
-**Implementation sketch**: extend `AccountUsage` to carry the rate-limit tier; weight headroom score by tier-relative-cost; prefer using cheaper-per-token accounts first.
+This proposed strategy would route by tokens per dollar instead of usage percentage. It is unimplemented, and no current strategy routes by tokens per dollar.
 
-**Why deferred**: requires knowing each plan tier's actual token limit (Anthropic doesn't publish this explicitly per tier — it's inferred).
+**Implementation sketch**
+
+The operator would supply each plan's price because the tool tracks no prices. The strategy would divide estimated token capacity by that price to get tokens per dollar. It would use that figure to weight the headroom score. Only the 5-hour window has a capacity calibration. The 7-day term has none yet.
+
+The weighted ranking would exclude accounts whose tier `resolve_plan_tier` marks ineligible for sizing. Sizing requires a known multiplier and a profile reading no older than `plan_tiers.profile_max_age_hours` (24 hours by default). Never use the credential file's `claudeAiOauth.rateLimitTier`. Sign-in sets it and token refreshes leave it unchanged. Its stored copy, `plan_tier_file`, is for display only.
+
+**Why deferred**
+
+Exact token limits per tier are unknown. For tiers with a known multiplier, the tool uses a configured estimate of how many new tokens consume one percentage point of the 5-hour window.
 
 ### `time_of_day_aware`
 
