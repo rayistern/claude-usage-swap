@@ -2,6 +2,12 @@
 
 The "strategy" knob controls which account `cus` picks as a swap target when an account crosses a threshold. Set in `~/claude-accounts/config.yaml` under `strategy:`. The picker is invoked by `decide_swap()` after the threshold check decides we need to swap *away* from the current account.
 
+## Plan sizes and percentages
+
+Each usage percentage shows how much of the account's own window it has used. Window capacity varies by plan size, so equal percentages can represent different amounts of remaining capacity. Swap strategies do not adjust for plan size.
+
+To compare how long the same workload could run in each account's 5-hour window, run `cus panes --me`. The `SIZING` line estimates time remaining on the current account. The `PLACEMENT` line lists other accounts when estimates are available.
+
 ## Current strategies (shipping in v0.1)
 
 ### `smart` (recommended default)
@@ -193,11 +199,9 @@ Hand the swap decision to an LLM instead of a hand-coded scoring function. The o
 
 ### `cost_aware`
 
-Different Pro/Max plan tiers have different rate-limit-tier costs. If we can read `claudeAiOauth.rateLimitTier` per account from `.credentials.json` and know each tier's effective cap, the strategy could route based on **tokens-per-dollar** rather than usage percentage.
+Current strategies do not route by tokens per dollar. For sizing, `resolve_plan_tier` uses `plan_tier_profile`, the profile reading stored in account state. Only a fresh reading with a known multiplier qualifies for sizing.
 
-**Implementation sketch**: extend `AccountUsage` to carry the rate-limit tier; weight headroom score by tier-relative-cost; prefer using cheaper-per-token accounts first.
-
-**Why deferred**: requires knowing each plan tier's actual token limit (Anthropic doesn't publish this explicitly per tier — it's inferred).
+The credential file's `claudeAiOauth.rateLimitTier` is set at sign-in. Token refreshes leave it unchanged, so it can be stale after a plan change. The stored copy, `plan_tier_file`, is for display only.
 
 ### `time_of_day_aware`
 
