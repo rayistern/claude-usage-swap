@@ -4,7 +4,7 @@ The "strategy" knob controls which account `cus` picks as a swap target when an 
 
 ## Plan sizes and percentages
 
-Each usage percentage shows how much of the account's own window it has used. Window capacity varies by plan size, so equal percentages can represent different amounts of remaining capacity. Swap strategies do not adjust for plan size.
+Each usage percentage is the share of that account's own window already used. Window capacity varies by plan size, so equal percentages can represent different amounts of remaining capacity. Swap strategies do not adjust for plan size.
 
 To compare how long the same workload could run in each account's 5-hour window, run `cus panes --me`. The `SIZING` line estimates time remaining on the current account. The `PLACEMENT` line lists other accounts when estimates are available.
 
