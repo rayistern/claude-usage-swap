@@ -6,7 +6,12 @@ The "strategy" knob controls which account `cus` picks as a swap target when an 
 
 Each usage percentage is the share of that account's own window already used. Window capacity varies by plan size, so equal percentages can represent different amounts of remaining capacity. Swap strategies do not adjust for plan size.
 
-To compare how long the same workload could run in each account's 5-hour window, run `cus panes --me`. The `SIZING` line estimates time remaining on the current account. The `PLACEMENT` line lists other accounts when estimates are available.
+In `cus panes --me`, both estimates cover only the 5-hour window. Neither accounts for weekly allowances.
+
+- `SIZING` estimates how long the current account's headroom will last. It uses the higher of the account's measured burn rate across all panes and this pane's burn rate. If required inputs are missing, the line says `unknown` or is absent.
+- `PLACEMENT` estimates how long each other account's headroom would last if this pane's burn rate were added to that account's own rate. The line is absent if no other account has an estimate.
+
+The two estimates use different burn rates, so don't compare them directly.
 
 ## Current strategies (shipping in v0.1)
 
@@ -40,7 +45,7 @@ smart_strategy:
 
 ### `headroom`
 
-Simpler version of `smart` — same hard 7d cap filter, but pure weighted headroom score without burn-soon bonus or cold-account handling. Good for users who want a straightforward "pick the one with most room" but with the 7d cap protection.
+Like `smart`, this strategy applies the hard 7-day cap. It favors the account with the most percentage headroom. It weights the unused percentages in the 5-hour and 7-day windows, then subtracts any lane-load penalty. It skips the burn-soon bonus and cold-account penalty.
 
 Config (`headroom_strategy:`):
 
@@ -199,9 +204,17 @@ Hand the swap decision to an LLM instead of a hand-coded scoring function. The o
 
 ### `cost_aware`
 
-Current strategies do not route by tokens per dollar. For sizing, `resolve_plan_tier` uses `plan_tier_profile`, the profile reading stored in account state. Only a fresh reading with a known multiplier qualifies for sizing.
+**Concept**
 
-The credential file's `claudeAiOauth.rateLimitTier` is set at sign-in. Token refreshes leave it unchanged, so it can be stale after a plan change. The stored copy, `plan_tier_file`, is for display only.
+This proposed strategy would route by tokens per dollar instead of usage percentage. It is unimplemented, and no current strategy routes by tokens per dollar.
+
+**Implementation sketch**
+
+Weight the headroom score by tier capacity only when `resolve_plan_tier` returns a tier eligible for sizing. That requires a known multiplier and a profile reading no older than `plan_tiers.profile_max_age_hours` (24 hours by default). Never use the credential file's `claudeAiOauth.rateLimitTier`. Sign-in sets it and token refreshes leave it unchanged. Its stored copy, `plan_tier_file`, is for display only.
+
+**Why deferred**
+
+Exact token limits per tier are unknown. The tool estimates how many tokens consume one percentage point of each tier's 5-hour window. Plan cost is not tracked.
 
 ### `time_of_day_aware`
 
